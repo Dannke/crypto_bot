@@ -1,6 +1,7 @@
 # =============================================================================
 # crypto_bot — strategy, risk & runtime configuration.
-# Copy to "config/settings.yaml" (gitignored). Validated by pydantic schemas in
+# For local experiments use a separate config file and pass it with --config.
+# config/settings.yaml is the versioned research configuration. Validated by pydantic schemas in
 # src/crypto_bot/config/schemas.py. Runtime-mode policy (e.g. refusing to start
 # in LIVE until paper + tests are ready) is enforced by the orchestrator, not here.
 # =============================================================================

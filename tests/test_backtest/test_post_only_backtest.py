@@ -26,7 +26,7 @@ from crypto_bot.simulation.backtester import Backtester
 from crypto_bot.simulation.historical_source import HistoricalCandleSource
 from crypto_bot.storage.db import Database
 
-from ._shared import golden_config
+from ._shared import golden_config, synthetic_instrument_cache
 
 # Полный бэктест на 300 барах × 5 символов (~30 с): warmup z-score (48 баров),
 # режима и ребаланс раз в 12 ч требуют горизонта — на 240 барах сделок нет
@@ -111,6 +111,7 @@ def _run(tmp_path, config: Config, name: str):
         db=db,
         strategy_mode=StrategyType.PORTFOLIO,
         regime_config=TEST_REGIME,
+        instrument_cache=synthetic_instrument_cache(universe),
     )
     summary = backtester.run()
     conn = sqlite3.connect(db.db_path)

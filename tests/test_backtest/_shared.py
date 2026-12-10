@@ -7,10 +7,13 @@ Reusable across:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from crypto_bot.config.env import Config, EnvConfig
 from crypto_bot.config.schemas import Settings
 from crypto_bot.core.enums import Mode
 from crypto_bot.core.types import Candle
+from crypto_bot.data.instruments import InstrumentCache, InstrumentSpec
 
 # --------------------------------------------------------------------------- #
 # Candles
@@ -94,6 +97,23 @@ MARKET_QUOTE_VOLUME: dict[str, float] = {
     "ETH/USDT": 10_000_000_000,
     "DOGE/USDT": 500_000_000,
 }
+
+
+def synthetic_instrument_cache(symbols: Iterable[str]) -> InstrumentCache:
+    """Keep admission and sizing active for synthetic candle universes."""
+    return InstrumentCache.from_specs(
+        InstrumentSpec(
+            symbol=symbol.replace("/", ""),
+            qty_step=1e-6,
+            min_order_qty=1e-6,
+            min_notional_value=1.0,
+            tick_size=0.01,
+            max_leverage=10,
+            status="Trading",
+            contract_type="LinearPerpetual",
+        )
+        for symbol in symbols
+    )
 
 # --------------------------------------------------------------------------- #
 # Config builders

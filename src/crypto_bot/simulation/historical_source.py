@@ -33,6 +33,8 @@ class HistoricalCandleSource:
         closed_eth = source.slice(1_700_000_000_000, "ETH/USDT", "1h")
     """
 
+    DEFAULT_SLICE_LIMIT = 400
+
     def __init__(self, repo: CandleRepository | None = None) -> None:
         self._repo = repo
         # { (symbol, timeframe): (candles, close_times, period_ms) }
@@ -59,7 +61,9 @@ class HistoricalCandleSource:
         close_times = [c.timestamp + period_ms for c in candles]
         self._cache[(symbol, timeframe)] = (candles, close_times, period_ms)
 
-    def slice(self, as_of_ms: int, symbol: str, timeframe: str, limit: int = 400) -> list[Candle]:
+    def slice(
+        self, as_of_ms: int, symbol: str, timeframe: str, limit: int = DEFAULT_SLICE_LIMIT,
+    ) -> list[Candle]:
         """Return up to ``limit`` bars fully closed by *as_of_ms*.
 
         This is an O(log n) operation on the in-memory cache, followed by a

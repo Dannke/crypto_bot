@@ -19,7 +19,7 @@ from crypto_bot.simulation.historical_source import HistoricalCandleSource
 from crypto_bot.storage.db import Database
 from crypto_bot.strategy.portfolio_strategies import MOMENTUM_V0_STRATEGY_NAME
 
-from ._shared import golden_config
+from ._shared import golden_config, synthetic_instrument_cache
 
 PERIOD_MS = 3_600_000
 BASE_TS = 1_700_000_000_000
@@ -82,6 +82,7 @@ def _run(tmp_path, symbol_candles: dict[str, list[Candle]], config=None, regime_
         strategy_mode=StrategyType.PORTFOLIO,
         portfolio_limits=limits,
         regime_config=regime_config,
+        instrument_cache=synthetic_instrument_cache(symbols),
     )
     summary = bt.run()
     conn = sqlite3.connect(db.db_path)

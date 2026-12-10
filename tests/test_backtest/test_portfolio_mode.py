@@ -11,6 +11,7 @@ import sqlite3
 
 import pytest
 
+from crypto_bot.config.schemas import RegimeConfig
 from crypto_bot.core.enums import StrategyType
 from crypto_bot.core.types import Candle
 from crypto_bot.portfolio import PortfolioRiskLimits
@@ -18,8 +19,7 @@ from crypto_bot.simulation.backtester import Backtester
 from crypto_bot.simulation.historical_source import HistoricalCandleSource
 from crypto_bot.storage.db import Database
 
-from ._shared import golden_config, uptrend_candles
-from crypto_bot.config.schemas import RegimeConfig
+from ._shared import golden_config, synthetic_instrument_cache, uptrend_candles
 
 PERIOD_MS = 3_600_000
 BASE_TS = 1_700_000_000_000
@@ -56,6 +56,7 @@ def _run(
         strategy_mode=strategy_mode,
         portfolio_limits=portfolio_limits,
         regime_config=regime_config,
+        instrument_cache=synthetic_instrument_cache(symbols),
     )
     summary = bt.run()
     conn = sqlite3.connect(db.db_path)

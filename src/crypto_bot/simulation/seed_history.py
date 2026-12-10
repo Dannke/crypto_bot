@@ -12,17 +12,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import closing
 from dataclasses import replace as dataclass_replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from ..config.settings import load_settings
+from ..config.settings import Config, load_settings
+from ..core.exceptions import DataFeedError
 from ..core.types import Candle
 from ..data.exchange import MarketDataClient
-from ..storage.db import Database, Repositories
+from ..storage.db import CandleRepository, Database
+from .time_window import resolve_utc_window
 
 
-def _parse_args() -> argparse.Namespace:
+def parse_seed_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Seed historical OHLCV data from exchange")
     parser.add_argument("symbol", help="Trading pair (e.g. BTC/USDT)")
     parser.add_argument("timeframe", help="Timeframe (e.g. 1h, 4h, 1d)")
@@ -34,6 +38,41 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def seed_config(config_path: str, network: str) -> Config:
+    config = load_settings(yaml_path=Path(config_path))
+    if network == "auto":
+        return config
+    env = config.env.model_copy(update={"exchange_sandbox": network == "testnet"})
+    return dataclass_replace(config, env=env)
+
+
+def store_page(
+    repo: CandleRepository, symbol: str, timeframe: str, rows: list[list[Any]],
+    since_ms: int, end_ms: int,
+) -> tuple[int, int]:
+    """Store in-window rows. Return the next cursor and actual number inserted."""
+    if not rows:
+        return end_ms + 1, 0
+    candles = []
+    last_ts = int(rows[0][0])
+    for row in rows:
+        ts = int(row[0])
+        last_ts = max(last_ts, ts)
+        if since_ms <= ts <= end_ms:
+            candles.append(Candle(
+                timestamp=ts, open=float(row[1]), high=float(row[2]),
+                low=float(row[3]), close=float(row[4]), volume=float(row[5]),
+            ))
+    if last_ts < since_ms:
+        raise DataFeedError(f"{symbol} {timeframe}: OHLCV page made no progress at {since_ms}")
+    # Public ccxt loaders have no verified market provenance (backlog item 10).
+    inserted = repo.upsert_many(symbol, timeframe, candles, market="unverified")
+    if candles:
+        latest = datetime.fromtimestamp(max(c.timestamp for c in candles) / 1000, tz=UTC)
+        print(f"  {len(candles):>3} candles, {inserted} inserted, up to {latest}")
+    return last_ts + 1, inserted
+
+
 async def _run(
     symbol: str = "",
     timeframe: str = "",
@@ -42,63 +81,21 @@ async def _run(
     network: str = "mainnet",
     config_path: str = "config/settings.yaml",
 ) -> None:
-    config = load_settings(yaml_path=Path(config_path))
-
-    # Override network
-    if network == "mainnet":
-        new_env = config.env.model_copy(update={"exchange_sandbox": False})
-        config = dataclass_replace(config, env=new_env)
-    elif network == "testnet":
-        new_env = config.env.model_copy(update={"exchange_sandbox": True})
-        config = dataclass_replace(config, env=new_env)
-
-    now = datetime.now()
-    end_ms = int(datetime.fromisoformat(end).timestamp() * 1000) if end else int(now.timestamp() * 1000)
-    start_ms = int(datetime.fromisoformat(start).timestamp() * 1000) if start else end_ms - 30 * 86400 * 1000
-
-    db = Database(config.settings.storage.db_path)
-    repos = Repositories(db)
-    limit = 200
-
+    since, end_ms = resolve_utc_window(start, end, default_days=30)
+    config = seed_config(config_path, network)
     total = 0
-    since = start_ms
-
-    async with MarketDataClient(config) as client:
-        while since < end_ms:
-            raw = await client.fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
-            if not raw:
-                break
-
-            candles = []
-            for r in raw:
-                ts = int(r[0])
-                if ts > end_ms:
-                    break
-                candles.append(Candle(
-                    timestamp=ts, open=float(r[1]), high=float(r[2]),
-                    low=float(r[3]), close=float(r[4]), volume=float(r[5]),
-                ))
-
-            if not candles:
-                break
-
-            # ccxt here is configured for spot (backlog item 10), but the series is not checked
-            # against the spot API: it is stored as 'unverified', like the archive
-            inserted = repos.candles.upsert_many(symbol, timeframe, candles, market="unverified")
-            total += inserted
-
-            last_ts = candles[-1].timestamp
-            since = last_ts + 1
-            last_dt = datetime.fromtimestamp(last_ts / 1000)
-
-            print(f"  {len(candles):>3} candles, {inserted} inserted, up to {last_dt}")
-
+    with closing(Database(config.settings.storage.db_path)) as db:
+        repo = CandleRepository(db)
+        async with MarketDataClient(config) as client:
+            while since <= end_ms:
+                raw = await client.fetch_ohlcv(symbol, timeframe, limit=200, since=since)
+                since, inserted = store_page(repo, symbol, timeframe, raw, since, end_ms)
+                total += inserted
     print(f"Done: {total} candles seeded for {symbol} {timeframe}")
-    db.close()
 
 
 def main() -> None:
-    args = _parse_args()
+    args = parse_seed_args()
     asyncio.run(_run(
         symbol=args.symbol,
         timeframe=args.timeframe,

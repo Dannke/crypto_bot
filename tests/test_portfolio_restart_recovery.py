@@ -7,55 +7,39 @@ Verifies that:
 """
 from __future__ import annotations
 
-import asyncio
-import tempfile
-from pathlib import Path
+from contextlib import closing
 
 import pytest
 
-from crypto_bot.config.settings import load_settings
 from crypto_bot.config.env import Config
-from crypto_bot.config.schemas import RegimeConfig
 from crypto_bot.core.enums import Mode
 from crypto_bot.orchestrator_portfolio import (
-    run_portfolio_orchestrator,
-    _load_rebalance_state,
-    _save_rebalance_state,
     REBALANCE_STATE_KEY,
     REGIME_STATE_KEY,
+    _load_rebalance_state,
+    _save_rebalance_state,
 )
-from crypto_bot.storage.db import Database, Repositories
+from crypto_bot.storage.db import Database
 
 
 @pytest.fixture
-def temp_db():
+def temp_db(tmp_path):
     """Create a temporary database for testing."""
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-        db_path = f.name
-    yield db_path
-    # Windows fix: retry deletion with small delay to allow DB connections to close
-    import time
-    for _ in range(10):
-        try:
-            Path(db_path).unlink(missing_ok=True)
-            break
-        except PermissionError:
-            time.sleep(0.1)
+    return tmp_path / "restart.db"
 
 
 @pytest.fixture
-def test_config(temp_db):
+def test_config(temp_db, settings_factory, env_factory):
     """Create a test configuration with portfolio settings."""
-    config = load_settings()
-    config.settings.storage.db_path = temp_db
-    config.settings.runtime.mode = Mode.PAPER
-    config.settings.portfolio.strategy_name = "cross_sectional_momentum_v0"
-    config.settings.portfolio.rebalance_persist = True
-    config.settings.portfolio.regime_cadence_hours = 1
-    config.settings.portfolio.csm.rebalance_hours = 24
-    config.settings.portfolio.csm.long_percentile = 0.75
-    config.settings.portfolio.csm.short_percentile = 0.25
-    return Config(settings=config.settings, env=config.env)
+    settings = settings_factory(
+        storage__db_path=str(temp_db),
+        runtime__mode=Mode.PAPER,
+        portfolio__strategy_name="cross_sectional_momentum_v0",
+        portfolio__rebalance_persist=True,
+        portfolio__regime_cadence_hours=1,
+        portfolio__csm={"rebalance_hours": 24, "long_percentile": 0.75, "short_percentile": 0.25},
+    )
+    return Config(settings=settings, env=env_factory())
 
 
 class TestRebalanceStatePersistence:
@@ -118,29 +102,16 @@ class TestOrchestratorRestartRecovery:
         self, test_config, temp_db
     ):
         """Test that rebalance/regime state persists when orchestrator restarts."""
-        # This test simulates a restart by running the orchestrator,
-        # stopping it, and starting a new instance with the same DB.
-
-        # We can't easily run the full orchestrator in a test,
-        # so we test the persistence functions directly.
-        db = Database(temp_db)
-        try:
-            # Simulate first orchestrator run - save state
-            next_rebalance_ms = 1_700_000_000_000
-            next_regime_ms = 1_700_000_360_000
-            await _save_rebalance_state(
-                Database(temp_db), next_rebalance_ms, next_regime_ms
-            )
-
-            # Simulate restart - new orchestrator loads state
-            loaded_rebalance, loaded_regime = await _load_rebalance_state(
-                Database(temp_db)
-            )
-
-            assert loaded_rebalance == next_rebalance_ms
-            assert loaded_regime == next_regime_ms
-        finally:
-            pass
+        path = test_config.settings.storage.db_path
+        assert path == str(temp_db)
+        next_rebalance_ms = 1_700_000_000_000
+        next_regime_ms = 1_700_000_360_000
+        with closing(Database(path)) as db:
+            await _save_rebalance_state(db, next_rebalance_ms, next_regime_ms)
+        with closing(Database(path)) as db:
+            loaded_rebalance, loaded_regime = await _load_rebalance_state(db)
+        assert loaded_rebalance == next_rebalance_ms
+        assert loaded_regime == next_regime_ms
 
 
 class TestSchedulerCadenceSeparation:
@@ -164,11 +135,9 @@ class TestStateKeyConstants:
     """Test that state key constants are defined correctly."""
 
     def test_rebalance_state_key(self):
-        from crypto_bot.orchestrator_portfolio import REBALANCE_STATE_KEY
         assert REBALANCE_STATE_KEY == "portfolio_rebalance_state"
 
     def test_regime_state_key(self):
-        from crypto_bot.orchestrator_portfolio import REGIME_STATE_KEY
         assert REGIME_STATE_KEY == "portfolio_regime_state"
 
 

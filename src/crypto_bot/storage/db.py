@@ -715,6 +715,16 @@ class CandleRepository:
             self._has_market = "market" in columns
         return self._has_market
 
+    def available_markets(self, symbol: str, timeframe: str) -> list[str] | None:
+        """Return the stored markets, or None for an archive without market attribution."""
+        if not self._market_column():
+            return None
+        rows = self._db.conn.execute(
+            "SELECT DISTINCT market FROM candles WHERE symbol=? AND timeframe=? ORDER BY market",
+            (symbol, timeframe),
+        )
+        return [row[0] for row in rows]
+
     def _where(self, symbol: str, timeframe: str, market: str | None) -> tuple[str, list]:
         """The WHERE clause selecting one series of the pair."""
         if not self._market_column():
@@ -725,15 +735,10 @@ class CandleRepository:
                 )
             return "symbol=? AND timeframe=?", [symbol, timeframe]
         if market is None:
-            stored = [
-                row[0] for row in self._db._conn.execute(
-                    "SELECT DISTINCT market FROM candles WHERE symbol=? AND timeframe=?",
-                    (symbol, timeframe),
-                )
-            ]
+            stored = self.available_markets(symbol, timeframe) or []
             if len(stored) > 1:
                 raise StorageError(
-                    f"candles of {symbol} {timeframe} are stored for markets {sorted(stored)}: "
+                    f"candles of {symbol} {timeframe} are stored for markets {stored}: "
                     "name the market to read"
                 )
             if not stored:
@@ -752,6 +757,8 @@ class CandleRepository:
         since_ms: int = 0,
         limit: int = 400,
         market: str | None = None,
+        *,
+        until_ms: int | None = None,
     ) -> list[Candle]:
         """Последние ``limit`` свечей начиная с ``since_ms``, в порядке возрастания.
 
@@ -759,15 +766,20 @@ class CandleRepository:
         ``policy.MAX_CANDLES_LOOKBACK``. Бэктесту нужна вся история — он
         обязан использовать :meth:`fetch_since`, а не увеличивать limit здесь.
 
-        Берутся именно ПОСЛЕДНИЕ свечи (ORDER BY DESC + разворот), а не первые:
+        Обе границы времени открытия свечи включены. Берутся ПОСЛЕДНИЕ свечи:
         фиду нужен свежий хвост истории, а не её начало.
         """
         where, params = self._where(symbol, timeframe, market)
         limit_val = max(1, min(int(limit), policy.MAX_CANDLES_LOOKBACK))
+        where += " AND ts_ms >= ?"
+        params.append(since_ms)
+        if until_ms is not None:
+            where += " AND ts_ms <= ?"
+            params.append(until_ms)
         rows = self._db._conn.execute(
             "SELECT symbol, timeframe, ts_ms as timestamp, open, high, low, close, volume "
-            f"FROM candles WHERE {where} AND ts_ms >= ? ORDER BY ts_ms DESC LIMIT ?",
-            (*params, since_ms, limit_val),
+            f"FROM candles WHERE {where} ORDER BY ts_ms DESC LIMIT ?",
+            (*params, limit_val),
         ).fetchall()
         return [Candle(**row) for row in reversed(rows)]
 
@@ -778,8 +790,10 @@ class CandleRepository:
         since_ms: int,
         limit: int | None = None,
         market: str | None = None,
+        *,
+        until_ms: int | None = None,
     ) -> list[Candle]:
-        """ВСЕ свечи начиная с ``since_ms``, в порядке возрастания.
+        """ВСЕ свечи от ``since_ms`` до ``until_ms`` включительно, в порядке возрастания.
 
         Путь воспроизведения истории для бэктеста, намеренно НЕ ограниченный
         ``policy.MAX_CANDLES_LOOKBACK``: эта политика защищает частоту обращений
@@ -792,15 +806,19 @@ class CandleRepository:
         ~1.7% запрошенного и почти всегда промахивался мимо нужного окна.
         """
         where, params = self._where(symbol, timeframe, market)
+        where += " AND ts_ms >= ?"
+        params.append(since_ms)
+        if until_ms is not None:
+            where += " AND ts_ms <= ?"
+            params.append(until_ms)
         sql = (
             "SELECT symbol, timeframe, ts_ms as timestamp, open, high, low, close, volume "
-            f"FROM candles WHERE {where} AND ts_ms >= ? ORDER BY ts_ms ASC"
+            f"FROM candles WHERE {where} ORDER BY ts_ms ASC"
         )
-        args: list = [*params, since_ms]
         if limit is not None:
             sql += " LIMIT ?"
-            args.append(max(1, int(limit)))
-        rows = self._db._conn.execute(sql, args).fetchall()
+            params.append(max(1, int(limit)))
+        rows = self._db._conn.execute(sql, params).fetchall()
         return [Candle(**row) for row in rows]
 
     def upsert_many(
@@ -816,14 +834,14 @@ class CandleRepository:
         if not candles:
             return 0
         with self._db._conn:
-            self._db._conn.executemany(
+            cursor = self._db._conn.executemany(
                 """INSERT OR IGNORE INTO candles
                    (symbol, timeframe, market, ts_ms, open, high, low, close, volume)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [(symbol, timeframe, market, c.timestamp, c.open, c.high, c.low, c.close, c.volume)
                  for c in candles],
             )
-        return len(candles)
+        return cursor.rowcount
 
     def latest_ts(self, symbol: str, timeframe: str, market: str | None = None) -> int | None:
         """Get the latest candle timestamp for a symbol/timeframe."""
@@ -890,6 +908,14 @@ class PositionRepository:
     def __init__(self, db: Database):
         self._db = db
 
+    @staticmethod
+    def _from_row(row: sqlite3.Row) -> Position:
+        fields = dict(row)
+        fields["side"] = Side(fields["side"])
+        fields["status"] = TradeStatus(fields["status"])
+        fields["mode"] = Mode(fields["mode"])
+        return Position(**fields)
+
     def list_open(self, symbol: str | None = None) -> list[Position]:
         sql = "SELECT * FROM positions WHERE status='open'"
         params = []
@@ -898,7 +924,7 @@ class PositionRepository:
             params.append(symbol)
         sql += " ORDER BY opened_at_ms DESC"
         rows = self._db._conn.execute(sql, tuple(params)).fetchall()
-        return [Position(**row) for row in rows]
+        return [self._from_row(row) for row in rows]
 
     def list_closed(self, symbol: str | None = None, limit: int = 1000) -> list[Position]:
         sql = "SELECT * FROM positions WHERE status='closed'"
@@ -909,7 +935,7 @@ class PositionRepository:
         sql += " ORDER BY closed_at_ms DESC LIMIT ?"
         params.append(limit)
         rows = self._db._conn.execute(sql, tuple(params)).fetchall()
-        return [Position(**row) for row in rows]
+        return [self._from_row(row) for row in rows]
 
     def open_exists(self, symbol: str, timeframe: str | None = None) -> bool:
         if timeframe:
