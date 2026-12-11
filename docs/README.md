@@ -35,14 +35,11 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 | Работа | Где находится | Что дальше |
 |---|---|---|
 | Гипотеза funding/basis, поправки 1–3 | `research/funding-basis-cycle-1` на `e27eabf` | Сохранять зафиксированные окна и правила до первого измерения |
-| Task 3, рынок инструмента и схема v12 | `feat/market-attribute`, реализация `04fd183`, обзор `60a4310` | На этой ветке можно готовить загрузчик для Task 4 |
-| Task 2, метрики вердикта | Отдельная ветка `feat/verdict-metrics` на `1bb0f19` | Перенести проверенную реализацию при интеграции исследовательских веток |
+| Task 2, метрики вердикта | Реализация из `feat/verdict-metrics` влита в `feat/market-attribute` | Использовать при проверке вердикта funding/basis |
+| Task 3, рынок инструмента и схема v12 | `feat/market-attribute`, реализация `04fd183`, обзор `60a4310` | Использовать раздельные ряды для spot и linear |
+| Task 4, данные BTC и ETH | [Отчёт G1](research/funding-basis/cycle-1/data-g1.md) | Использовать локальную `data/funding_basis.db` |
+| Task 5, исполнение пары и учёт | Тесты пары и [поправка к закрытию MR](research/mean-reversion/cycle-2/4-closure.md#поправка-2026-12-11-utc-комиссии-в-эквити) | [Task 6](research/funding-basis/plan.md#task-6--риск-пары-и-счёта--m--pr-c), общий стоп и запас маржи пары |
 
-Указанные вершины веток сверены с `origin` 10 декабря. Следующая самостоятельная задача —
-подготовить загрузку часовых свечей BTC и ETH по двум рынкам, ставок фандинга и параметров
-маржи в отдельную v12 БД. Критерии приёмки загрузки включают покрытие и разрывы каждого ряда.
-Порядок работ и ограничения на просмотр данных зафиксированы в
-[Task 4](research/funding-basis/plan.md#task-4--данные--m--pr-7).
 Команды установки и локальной проверки находятся в [корневом README](../README.md).
 
 ## Структура
@@ -59,7 +56,8 @@ docs/
     ├── funding-basis/
     │   ├── plan.md                    ← план шага cash-and-carry: задачи, риски, DoD
     │   └── cycle-1/
-    │       └── 1-hypothesis-and-decision-rule.md ← Task 0': гипотеза, decision rule, гейты — до измерений; поправки 1–3
+    │       ├── 1-hypothesis-and-decision-rule.md ← Task 0': гипотеза, decision rule, гейты — до измерений; поправки 1–3
+    │       └── data-g1.md               ← Task 4: покрытие рядов и отпечаток базы
     ├── funding-carry/
     │   └── cycle-1/
     │       └── 1-hypothesis-and-decision-rule.md ← Task 0 межсекционного carry, отложен; F0–F5, D1, E1–E3

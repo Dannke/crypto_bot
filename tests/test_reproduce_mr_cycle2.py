@@ -1,11 +1,8 @@
-"""Тест 8 Task 1: прогон цикла 2 MR воспроизводится на текущем коде число в число.
+"""Тест 8 Task 1: прогон цикла 2 MR воспроизводит зафиксированный эталон.
 
-План — docs/research/funding-basis/plan.md, раздел 9, Task 1. Исправление учёта
-фандинга не должно сдвинуть прогон, в котором фандинга не было: те же строки
-decisions / equity / positions / trades в БД окон и тот же вывод
-scripts/mr_decision_rule.py, что опубликован в
-docs/research/mean-reversion/cycle-2/4-closure.md. Логика — в
-scripts/reproduce_mr_cycle2.py, тест её только запускает.
+До Task 5 эталон составляют архивные базы и вывод из 4-closure.md.
+После Task 5 эталон ``replay-after-fees.json`` учитывает момент списания комиссии.
+Сравнение выполняет scripts/reproduce_mr_cycle2.py.
 
 Запуск явный: CRYPTO_BOT_REPRODUCE_MR_CYCLE2=1 — два окна walk-forward идут около
 получаса. Без этой переменной или без данных на диске (data/ git не отслеживает)
@@ -20,13 +17,9 @@ from pathlib import Path
 
 import pytest
 
+from scripts.reproduce_mr_cycle2 import required_paths
+
 ROOT = Path(__file__).resolve().parents[1]
-REQUIRED = [
-    ROOT / "data" / "crypto_bot.db",
-    ROOT / "data" / "cache" / "bybit_instruments_2026-09-26T0709Z.json",
-    ROOT / "data" / "backtests" / "mr_cycle2_production" / "validation.db",
-    ROOT / "data" / "backtests" / "mr_cycle2_production" / "test.db",
-]
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("CRYPTO_BOT_REPRODUCE_MR_CYCLE2") != "1",
@@ -35,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_mr_cycle2_reproduces_number_for_number(tmp_path) -> None:
-    missing = [str(p.relative_to(ROOT)) for p in REQUIRED if not p.exists()]
+    missing = [str(p.relative_to(ROOT)) for p in required_paths() if not p.exists()]
     if missing:
         pytest.skip(f"нет на диске: {missing}")
 

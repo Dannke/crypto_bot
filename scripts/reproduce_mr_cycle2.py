@@ -21,13 +21,14 @@ Pinned exactly as in the production run (docs/research/mean-reversion/cycle-2/):
 Only the validation and test windows run: the decision rule reads nothing else,
 and every window replays on a fresh database of its own.
 
-Passes (exit 0) when both hold:
-1. decisions, equity, positions, trades and funding_payments of each window
-   equal data/backtests/mr_cycle2_production/ row for row, apart from the
-   columns stamped with the time of writing (created_at, updated_at,
-   trades.ts_ms). Only counts are printed, no values;
-2. scripts/mr_decision_rule.py on the reproduced databases prints the block
-   published in 4-closure.md, section 1, and exits 1 (REJECT) as there.
+After the accounting change (Task 5), exit 0 requires matching ordered-row
+digests and decision output from ``replay-after-fees.json``. With the earlier
+engine, comparison uses the archived production databases and decision output
+in 4-closure.md, section 1. In both cases the decision rule must exit 1
+(REJECT). Both comparisons exclude the wall-clock columns
+(created_at, updated_at, trades.ts_ms), and the earlier schema is projected
+to the v12 defaults for market and leg_group. Use the Python and dependency
+versions recorded with the corresponding reference for exact reproduction.
 
 Usage::
 
@@ -37,6 +38,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -65,6 +68,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CYCLE2 = ROOT / "docs" / "research" / "mean-reversion" / "cycle-2"
 PREREGISTRATION = CYCLE2 / "3-preregistration.md"
 CLOSURE = CYCLE2 / "4-closure.md"
+FEE_ACCOUNTING_REFERENCE = CYCLE2 / "replay-after-fees.json"
 CONFIG = ROOT / "config" / "settings.yaml"
 DATA_DB = ROOT / "data" / "crypto_bot.db"
 PRODUCTION_DIR = ROOT / "data" / "backtests" / "mr_cycle2_production"
@@ -89,6 +93,10 @@ TABLES = ("decisions", "equity", "positions", "trades", "funding_payments")
 # decisions.ts_ms, equity.ts_ms and positions.opened_at_ms / closed_at_ms.
 WALL_CLOCK_COLUMNS = {"created_at", "updated_at"}
 WALL_CLOCK_BY_TABLE = {"trades": {"ts_ms"}}
+LEGACY_MARKET_DEFAULTS = {
+    "positions": {"market": "'linear'", "leg_group": "NULL"},
+    "trades": {"market": "'linear'"},
+}
 PRODUCTION_LABEL = "data/backtests/mr_cycle2_production"
 CLOSURE_OUTPUT_MARKER = "Вывод (код возврата 1 = REJECT):"
 
@@ -173,7 +181,7 @@ def fmt(ts_ms: int) -> str:
     return datetime.fromtimestamp(ts_ms / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M")
 
 
-def table_rows(path: Path, table: str) -> tuple[list[str], list[tuple]]:
+def table_rows(path: Path, table: str, *, legacy_reference: bool = False) -> tuple[list[str], list[tuple]]:
     # Read-only and raw: Database() would migrate the production databases to v11
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
@@ -182,7 +190,13 @@ def table_rows(path: Path, table: str) -> tuple[list[str], list[tuple]]:
             row[1] for row in conn.execute(f"PRAGMA table_info({table})")
             if row[1] not in wall_clock
         ]
-        rows = conn.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid").fetchall()
+        select = columns.copy()
+        if legacy_reference:
+            for name, value in LEGACY_MARKET_DEFAULTS.get(table, {}).items():
+                if name not in columns:
+                    columns.append(name)
+                    select.append(f"{value} AS {name}")
+        rows = conn.execute(f"SELECT {', '.join(select)} FROM {table} ORDER BY rowid").fetchall()
         return columns, rows
     finally:
         conn.close()
@@ -193,7 +207,7 @@ def compare_databases(db_dir: Path) -> bool:
     for window in ("validation", "test"):
         for table in TABLES:
             cols_new, new = table_rows(db_dir / f"{window}.db", table)
-            cols_old, old = table_rows(PRODUCTION_DIR / f"{window}.db", table)
+            cols_old, old = table_rows(PRODUCTION_DIR / f"{window}.db", table, legacy_reference=True)
             if cols_new != cols_old:
                 print(f"{window}.{table}: columns differ {cols_new} vs {cols_old}")
                 identical = False
@@ -204,13 +218,26 @@ def compare_databases(db_dir: Path) -> bool:
     return identical
 
 
+def fingerprint_tables(db_dir: Path) -> dict[str, dict[str, str | int]]:
+    """Hash the ordered rows and column names after excluding wall-clock fields."""
+    manifest: dict[str, dict[str, str | int]] = {}
+    for window in ("validation", "test"):
+        for table in TABLES:
+            columns, rows = table_rows(db_dir / f"{window}.db", table)
+            payload = json.dumps([columns, rows], separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            manifest[f"{window}.{table}"] = {
+                "rows": len(rows), "sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+            }
+    return manifest
+
+
 def published_decision_output() -> list[str]:
     lines = CLOSURE.read_text(encoding="utf-8").splitlines()
     fence = lines.index("```", lines.index(CLOSURE_OUTPUT_MARKER))
     return lines[fence + 1:lines.index("```", fence + 1)]
 
 
-def check_decision_rule(db_dir: Path) -> bool:
+def decision_output(db_dir: Path) -> tuple[list[str], int, str]:
     val_db, test_db = db_dir / "validation.db", db_dir / "test.db"
     result = subprocess.run(
         [sys.executable, "scripts/mr_decision_rule.py", "--label", "production",
@@ -224,12 +251,19 @@ def check_decision_rule(db_dir: Path) -> bool:
         .replace(str(test_db), f"{PRODUCTION_LABEL}/test.db")
         .splitlines()
     )
-    expected = published_decision_output()
+    return output, result.returncode, result.stderr
+
+
+def check_decision_rule(db_dir: Path, expected: list[str] | None = None) -> bool:
+    output, returncode, stderr = decision_output(db_dir)
+    label = "replay-after-fees.json" if expected is not None else "4-closure.md"
+    if expected is None:
+        expected = published_decision_output()
     print("mr_decision_rule.py on the reproduced databases (paths shown as in 4-closure.md):")
     for line in output:
         print(f"  {line}")
-    if result.stderr.strip():
-        print(f"stderr: {result.stderr.strip()}")
+    if stderr.strip():
+        print(f"stderr: {stderr.strip()}")
     mismatches = [
         (i + 1, got, want)
         for i, (got, want) in enumerate(zip(output, expected, strict=False))
@@ -237,12 +271,35 @@ def check_decision_rule(db_dir: Path) -> bool:
     ]
     same = not mismatches and len(output) == len(expected)
     print(
-        f"decision output vs 4-closure.md: {len(output)} vs {len(expected)} lines, "
-        f"differing {len(mismatches) + abs(len(output) - len(expected))}; exit {result.returncode} (expected 1)"
+        f"decision output vs {label}: {len(output)} vs {len(expected)} lines, "
+        f"differing {len(mismatches) + abs(len(output) - len(expected))}; exit {returncode} (expected 1)"
     )
     for line_no, got, want in mismatches:
         print(f"  line {line_no}: got {got!r}, published {want!r}")
-    return same and result.returncode == 1
+    return same and returncode == 1
+
+
+def check_reference(db_dir: Path) -> bool:
+    if not FEE_ACCOUNTING_REFERENCE.exists():
+        tables_ok = compare_databases(db_dir)
+        decision_ok = check_decision_rule(db_dir)
+    else:
+        reference = json.loads(FEE_ACCOUNTING_REFERENCE.read_text(encoding="utf-8"))
+        print(f"fee accounting reference: {reference['accounting_commit']}")
+        observed = fingerprint_tables(db_dir)
+        for key, result in observed.items():
+            match = result == reference["tables"].get(key)
+            print(f"{key}: {result['rows']} rows; SHA-256 {'matches' if match else 'differs'}")
+        tables_ok = observed == reference["tables"]
+        decision_ok = check_decision_rule(db_dir, reference["decision_output"])
+    return tables_ok and decision_ok
+
+
+def required_paths() -> list[Path]:
+    paths = [DATA_DB, SPECS_SNAPSHOT]
+    if not FEE_ACCOUNTING_REFERENCE.exists():
+        paths.extend(PRODUCTION_DIR / f"{name}.db" for name in ("validation", "test"))
+    return paths
 
 
 def main() -> int:
@@ -257,11 +314,7 @@ def main() -> int:
     if stale:
         print(f"FAIL: {db_dir} already holds {stale}; a replay appends to an existing database")
         return 1
-    missing = [
-        str(p.relative_to(ROOT)) for p in
-        (DATA_DB, SPECS_SNAPSHOT, PRODUCTION_DIR / "validation.db", PRODUCTION_DIR / "test.db")
-        if not p.exists()
-    ]
+    missing = [str(p.relative_to(ROOT)) for p in required_paths() if not p.exists()]
     if missing:
         print(f"FAIL: not on disk: {missing}")
         return 1
@@ -276,11 +329,10 @@ def main() -> int:
     if instrument_cache is None:
         return 1
     run_windows(config, db_dir, instrument_cache)
-    tables_ok = compare_databases(db_dir)
-    decision_ok = check_decision_rule(db_dir)
-    verdict = "REPRODUCED" if tables_ok and decision_ok else "NOT REPRODUCED"
+    reproduced = check_reference(db_dir)
+    verdict = "REPRODUCED" if reproduced else "NOT REPRODUCED"
     print(f"VERDICT: {verdict}")
-    return 0 if tables_ok and decision_ok else 1
+    return 0 if reproduced else 1
 
 
 if __name__ == "__main__":
