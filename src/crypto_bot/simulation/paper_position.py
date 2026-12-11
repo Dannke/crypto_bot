@@ -29,10 +29,16 @@ class PaperPosition:
     pnl_pct: float | None = None
     pnl_abs: float | None = None
     closed_by: str | None = None  # stop_loss | take_profit | manual | signal
-    entry_fee_abs: float = 0.0  # entry commission, subtracted from P&L on close
+    entry_fee_abs: float = 0.0  # entry commission in quote currency
     position_id: int | None = None  # row id in the positions table, once persisted
     funding_abs: float = 0.0  # funding credited so far: positive received, negative paid
     funding_through_ms: int | None = None  # settlement time of the last credited funding event
+    market: str = "linear"
+    leg_group: str | None = None
+
+    @property
+    def price_key(self) -> tuple[str, str, str]:
+        return self.symbol, self.timeframe, self.market
 
     @property
     def is_open(self) -> bool:

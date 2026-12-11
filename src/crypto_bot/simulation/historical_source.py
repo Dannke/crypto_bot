@@ -24,7 +24,7 @@ from ..storage.db import CandleRepository
 class HistoricalCandleSource:
     """Candle provider that reads from the local archive, not from the exchange.
 
-    Stores candle data per (symbol, timeframe) pair. Usage::
+    Stores candle data per (symbol, timeframe, market). Usage::
 
         source = HistoricalCandleSource(repo)
         await source.load_all_async("BTC/USDT", "1h")
@@ -37,10 +37,9 @@ class HistoricalCandleSource:
 
     def __init__(self, repo: CandleRepository | None = None) -> None:
         self._repo = repo
-        # { (symbol, timeframe): (candles, close_times, period_ms) }
-        self._cache: dict[tuple[str, str], tuple[list[Candle], list[int], int]] = {}
+        self._cache: dict[tuple[str, str, str], tuple[list[Candle], list[int], int]] = {}
 
-    async def load_all_async(self, symbol: str, timeframe: str) -> None:
+    async def load_all_async(self, symbol: str, timeframe: str, market: str | None = None) -> None:
         """Load all available candles for *symbol* / *timeframe* into memory.
 
         Uses ``CandleRepository.fetch_since`` with ``since_ms=0`` and no row
@@ -49,20 +48,18 @@ class HistoricalCandleSource:
         DB (e.g. via ``scripts/seed_history.py``).
         """
         assert self._repo is not None, "HistoricalCandleSource needs a repo to load from DB"
-        candles = self._repo.fetch_since(symbol, timeframe, since_ms=0)
-        self._set_candles(symbol, timeframe, candles)
+        candles = self._repo.fetch_since(symbol, timeframe, since_ms=0, market=market)
+        self.load_all(symbol, timeframe, candles, market=market or "linear")
 
-    def load_all(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
+    def load_all(self, symbol: str, timeframe: str, candles: list[Candle], *, market: str = "linear") -> None:
         """Load pre-fetched candles (useful for tests / synthetic data)."""
-        self._set_candles(symbol, timeframe, candles)
-
-    def _set_candles(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
         period_ms = timeframe_to_seconds(timeframe) * 1000
         close_times = [c.timestamp + period_ms for c in candles]
-        self._cache[(symbol, timeframe)] = (candles, close_times, period_ms)
+        self._cache[(symbol, timeframe, market)] = (candles, close_times, period_ms)
 
     def slice(
         self, as_of_ms: int, symbol: str, timeframe: str, limit: int = DEFAULT_SLICE_LIMIT,
+        *, market: str = "linear",
     ) -> list[Candle]:
         """Return up to ``limit`` bars fully closed by *as_of_ms*.
 
@@ -71,7 +68,7 @@ class HistoricalCandleSource:
         ``open + period <= as_of_ms`` is included; partially-formed bars are
         excluded by construction, so no look-ahead is possible.
         """
-        key = (symbol, timeframe)
+        key = (symbol, timeframe, market)
         entry = self._cache.get(key)
         if entry is None:
             return []
@@ -83,7 +80,7 @@ class HistoricalCandleSource:
         return candles[start:idx]
 
     def slice_between(
-        self, start_ms: int, end_ms: int, symbol: str, timeframe: str,
+        self, start_ms: int, end_ms: int, symbol: str, timeframe: str, *, market: str = "linear",
     ) -> list[Candle]:
         """Return ALL bars whose close time is within [start_ms, end_ms].
 
@@ -91,7 +88,7 @@ class HistoricalCandleSource:
         complete window (e.g. building the unified replay clock) and must
         not silently drop history.
         """
-        key = (symbol, timeframe)
+        key = (symbol, timeframe, market)
         entry = self._cache.get(key)
         if entry is None:
             return []
@@ -102,9 +99,9 @@ class HistoricalCandleSource:
         hi = bisect.bisect_right(close_times, end_ms)
         return candles[lo:hi]
 
-    def is_loaded(self, symbol: str, timeframe: str) -> bool:
+    def is_loaded(self, symbol: str, timeframe: str, *, market: str = "linear") -> bool:
         """Check if a specific (symbol, timeframe) pair is loaded."""
-        key = (symbol, timeframe)
+        key = (symbol, timeframe, market)
         entry = self._cache.get(key)
         return entry is not None and len(entry[0]) > 0
 
@@ -115,4 +112,4 @@ class HistoricalCandleSource:
 
     @property
     def cached_keys(self) -> list[tuple[str, str]]:
-        return list(self._cache.keys())
+        return list(dict.fromkeys((symbol, timeframe) for symbol, timeframe, _ in self._cache))

@@ -154,8 +154,8 @@ def test_trade_insert_and_fetch(repos):
 # Equity
 # --------------------------------------------------------------------------- #
 def test_equity_insert_and_latest(repos):
-    repos.equity.insert(currency="USDT", equity=10000, drawdown_pct=0.0, mode=Mode.PAPER)
-    repos.equity.insert(currency="USDT", equity=9800, drawdown_pct=2.0, mode=Mode.PAPER)
+    repos.equity.insert(currency="USDT", equity=10000, drawdown_pct=0.0, mode=Mode.PAPER, ts_ms=1000)
+    repos.equity.insert(currency="USDT", equity=9800, drawdown_pct=2.0, mode=Mode.PAPER, ts_ms=1000)
     latest = repos.equity.latest(Mode.PAPER)
     assert latest is not None
     assert latest[0] == 9800.0

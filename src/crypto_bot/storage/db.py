@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 
 from ..core import policy
@@ -964,12 +965,14 @@ class PositionRepository:
         status: TradeStatus = TradeStatus.OPEN,
         market: str = "linear",
         leg_group: str | None = None,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> int:
         import time
         if opened_at_ms is None:
             opened_at_ms = int(time.time() * 1000)
-        with self._db._conn:
-            cur = self._db._conn.execute(
+        with (self._db.conn if conn is None else nullcontext(conn)) as writer:
+            cur = writer.execute(
                 """INSERT INTO positions
                    (symbol, timeframe, side, size, entry_price, stop, take, status, opened_at_ms, mode,
                     market, leg_group)
@@ -1000,12 +1003,13 @@ class PositionRepository:
         exit_price: float | None = None,
         pnl_pct: float | None = None,
         closed_at_ms: int | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> bool:
         import time
         # Support both `reason` and `closed_by` for backward compatibility
         close_reason = closed_by or reason
-        with self._db._conn:
-            row = self._db._conn.execute(
+        with (self._db.conn if conn is None else nullcontext(conn)) as writer:
+            row = writer.execute(
                 "SELECT id FROM positions WHERE id=? AND status='open'",
                 (position_id,),
             ).fetchone()
@@ -1013,7 +1017,7 @@ class PositionRepository:
                 return False
             pid = row[0]
             closed_at_ms = closed_at_ms or int(time.time() * 1000)
-            self._db._conn.execute(
+            writer.execute(
                 "UPDATE positions SET status='closed', closed_by=?, exit_price=?, pnl_pct=?, closed_at_ms=? WHERE id=?",
                 (close_reason, exit_price, pnl_pct, closed_at_ms, pid),
             )
@@ -1116,11 +1120,15 @@ class TradeRepository:
         status: OrderStatus = OrderStatus.FILLED,
         external_id: str | None = None,
         market: str = "linear",
+        *,
+        conn: sqlite3.Connection | None = None,
+        ts_ms: int | None = None,
     ) -> int:
         import time
-        ts_ms = int(time.time() * 1000)
-        with self._db._conn:
-            cur = self._db._conn.execute(
+        if ts_ms is None:
+            ts_ms = int(time.time() * 1000)
+        with (self._db.conn if conn is None else nullcontext(conn)) as writer:
+            cur = writer.execute(
                 """INSERT INTO trades
                    (position_id, symbol, side, order_type, size, price, status, ts_ms, mode, external_id,
                     market)
@@ -1183,7 +1191,7 @@ class EquityRepository:
     def latest(self, mode: Mode) -> tuple[float, float] | None:
         """Get latest equity for mode. Returns (equity, drawdown_pct) or None."""
         row = self._db._conn.execute(
-            "SELECT equity, drawdown_pct FROM equity WHERE mode=? ORDER BY ts_ms DESC LIMIT 1",
+            "SELECT equity, drawdown_pct FROM equity WHERE mode=? ORDER BY ts_ms DESC, id DESC LIMIT 1",
             (mode.value,),
         ).fetchone()
         return (row[0], row[1]) if row else None
@@ -1195,9 +1203,9 @@ class DecisionRepository:
     def __init__(self, db: Database):
         self._db = db
 
-    def insert(self, decision) -> int:
-        with self._db._conn:
-            self._db._conn.execute(
+    def insert(self, decision, *, conn: sqlite3.Connection | None = None) -> int:
+        with (self._db.conn if conn is None else nullcontext(conn)) as writer:
+            writer.execute(
                 """INSERT OR REPLACE INTO decisions
                    (ts_ms, symbol, timeframe, accepted, reject_reason, score, signal, outcome, detail)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",

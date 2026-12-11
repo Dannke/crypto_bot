@@ -154,6 +154,8 @@ class Position:
     closed_at: datetime | None = None
     exit_price: float | None = None
     pnl_pct: float | None = None
+    market: str = "linear"
+    leg_group: str | None = None
 
 
 @dataclass(slots=True)

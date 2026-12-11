@@ -56,7 +56,7 @@ from ..portfolio import (
 )
 from ..simulation.executor import SignalExecutor
 from ..simulation.pnl import PnLSummary, PnLTracker
-from ..simulation.portfolio_executor import PortfolioExecutor
+from ..simulation.portfolio_executor import PortfolioExecutionResult, PortfolioExecutor
 from ..storage.db import Database, Repositories
 from ..strategy.base import PortfolioStrategy
 from .historical_source import HistoricalCandleSource
@@ -207,7 +207,7 @@ class Backtester:
             )
             # Instrument cache will be set in run_async before use
             self._executor = PortfolioExecutor(
-                config, self._repos, PnLTracker(), instrument_cache=None
+                config, self._repos, PnLTracker(), instrument_cache=instrument_cache,
             )
             # Market-snapshot strategies (e.g. cross_sectional_momentum_v0)
             # evaluate closed bars via ``evaluate_market`` and rebalance on a
@@ -267,29 +267,68 @@ class Backtester:
             if start_ms <= ts <= end_ms
         )
 
-    def _open_position_prices(self, as_of: int) -> dict[tuple[str, str], float]:
-        """Last closed bar's close for every open position, keyed by (symbol, timeframe)."""
-        prices: dict[tuple[str, str], float] = {}
+    def _open_position_prices(self, as_of: int) -> dict[tuple[str, str, str], float]:
+        """Last closed bar of each open position's market."""
+        prices: dict[tuple[str, str, str], float] = {}
         for pos in self._executor.tracker.positions:
             if not pos.is_open:
                 continue
-            chk = self._source.slice(as_of, pos.symbol, pos.timeframe)
+            chk = self._source.slice(as_of, pos.symbol, pos.timeframe, market=pos.market)
             if chk:
-                prices[(pos.symbol, pos.timeframe)] = chk[-1].close
+                prices[pos.price_key] = chk[-1].close
+            elif pos.leg_group is not None:
+                raise ValueError(f"no closed {pos.market} bar for pair {pos.leg_group}")
         return prices
 
-    def _mark_to_market_equity(self, as_of: int) -> float:
+    def _mark_to_market_equity(self, as_of: int, *, terminal: bool = False) -> float:
         """Equity at ``as_of``: open positions at the last closed bar, funding included."""
-        return self._executor.tracker.mark_to_market(self._open_position_prices(as_of))
+        marks = self._open_position_prices(as_of)
+        tracker = self._executor.tracker
+        equity = tracker.mark_to_market(marks)
+        if terminal:
+            equity -= sum(
+                self._executor.liquidation_cost(p, marks.get(p.price_key, p.entry_price))
+                for p in tracker.positions if p.is_open
+            )
+        return equity
 
-    def _record_equity(self, as_of: int) -> None:
-        equity_now = self._mark_to_market_equity(as_of)
+    def _record_equity(self, as_of: int, *, terminal: bool = False) -> None:
+        equity_now = self._mark_to_market_equity(as_of, terminal=terminal)
         self._executor.tracker.record_equity(
             datetime.fromtimestamp(as_of / 1000, tz=UTC), equity_now,
         )
         self._repos.equity.insert(
             currency=self._quote, equity=equity_now,
             drawdown_pct=0.0, mode=Mode.PAPER, ts_ms=as_of,
+        )
+
+    def _pair_prices(self, symbol: str, timeframe: str, as_of: int) -> dict[str, float]:
+        prices = {}
+        for market in ("spot", "linear"):
+            bars = self._source.slice(as_of, symbol, timeframe, limit=1, market=market)
+            if bars and bars[-1].timestamp + timeframe_to_seconds(timeframe) * 1000 == as_of:
+                prices[market] = bars[-1].close
+        return prices
+
+    def open_pair(self, symbol: str, timeframe: str, as_of: int) -> PortfolioExecutionResult:
+        """Execute a two-market entry at this tick's closed prices."""
+        if not isinstance(self._executor, PortfolioExecutor):
+            raise ValueError("pair execution requires portfolio mode")
+        return self._executor.open_pair(
+            symbol, timeframe, self._pair_prices(symbol, timeframe, as_of),
+            timestamp_ms=as_of, equity=self._mark_to_market_equity(as_of),
+        )
+
+    def close_pair(self, leg_group: str, as_of: int, *, reason: str = "rebalance") -> dict[str, float | int]:
+        """Execute both exits together at the close of this tick."""
+        if not isinstance(self._executor, PortfolioExecutor):
+            raise ValueError("pair execution requires portfolio mode")
+        leg = next((p for p in self._executor.tracker.positions if p.is_open and p.leg_group == leg_group), None)
+        if leg is None:
+            return {"closed": 0, "closed_pnl": 0.0}
+        return self._executor.close_pair(
+            leg_group, self._pair_prices(leg.symbol, leg.timeframe, as_of),
+            closed_at_ms=as_of, reason=reason,
         )
 
     def _load_funding(self) -> None:
@@ -367,6 +406,7 @@ class Backtester:
                 self._start_ms, self._end_ms,
             )
             fastest_tf = min(self._timeframes, key=lambda tf: timeframe_to_seconds(tf))
+            terminal_tick = unified_clock[-1][0] if unified_clock else None
 
             bar_count = 0
             for as_of, fired_tfs in unified_clock:
@@ -423,7 +463,7 @@ class Backtester:
                         if self._mode == StrategyType.PORTFOLIO and self._market_strategy:
                             pass  # market strategies rebalance without features
                         else:
-                            self._record_equity(as_of)
+                            self._record_equity(as_of, terminal=as_of == terminal_tick)
                             bar_count += 1
                             continue
                 except Exception as exc:
@@ -450,11 +490,18 @@ class Backtester:
                             dd_pct, self._config.settings.risk.emergency_drawdown_pct,
                         )
                         current_prices: dict[str, dict[str, float]] = {}
-                        for (sym, tf), price in mtm_prices.items():
-                            current_prices.setdefault(sym, {})[tf] = price
-                        self._executor.close_all_positions(
-                            "emergency_drawdown", current_prices, closed_at_ms=as_of,
-                        )
+                        for (sym, tf, market), price in mtm_prices.items():
+                            if market == "linear":
+                                current_prices.setdefault(sym, {})[tf] = price
+                        if isinstance(self._executor, PortfolioExecutor):
+                            self._executor.close_all_positions(
+                                "emergency_drawdown", current_prices, closed_at_ms=as_of,
+                                market_prices=mtm_prices,
+                            )
+                        else:
+                            self._executor.close_all_positions(
+                                "emergency_drawdown", current_prices, closed_at_ms=as_of,
+                            )
 
                 # Post-only: заявки, размещённые на прошлых барах, получают шанс
                 # исполниться на текущем — до того, как будет принято новое
@@ -474,7 +521,7 @@ class Backtester:
 
                 # SL/TP for ALL open positions
                 for pos in list(self._executor.tracker.positions):
-                    if not pos.is_open:
+                    if not pos.is_open or pos.leg_group is not None:
                         continue
                     price_tf = fastest_tf if fastest_tf in self._timeframes else pos.timeframe
                     if not self._source.is_loaded(pos.symbol, price_tf):
@@ -490,7 +537,7 @@ class Backtester:
                         )
 
                 # Record equity on every tick (funding was credited at step 0)
-                self._record_equity(as_of)
+                self._record_equity(as_of, terminal=as_of == terminal_tick)
                 bar_count += 1
 
 
@@ -748,7 +795,7 @@ class Backtester:
             exit_reasons[(symbol, timeframe)] = reason
 
         for paper_pos in list(self._executor.tracker.positions):
-            if not paper_pos.is_open:
+            if not paper_pos.is_open or paper_pos.leg_group is not None:
                 continue
             if (paper_pos.symbol, paper_pos.side) in desired:
                 continue

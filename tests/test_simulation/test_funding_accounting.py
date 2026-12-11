@@ -217,7 +217,9 @@ def test_notional_is_quantity_times_price(tmp_path) -> None:
     executor, _ = _executor(tmp_path)
     prices = {"BTC/USDT": 50_000.0, "DOGE/USDT": 0.5}
     btc = _open(executor, "BTC/USDT", Side.SHORT, 0.1, prices["BTC/USDT"], T0 + HOUR)    # 0.02 BTC
-    doge = _open(executor, "DOGE/USDT", Side.SHORT, 0.1, prices["DOGE/USDT"], T0 + HOUR)  # 2000 DOGE
+    # Комиссия BTC уже уменьшила эквити. Задаём тот же номинал в USDT, а не тот же вес.
+    doge_weight = 1000 / executor.tracker.current_equity
+    doge = _open(executor, "DOGE/USDT", Side.SHORT, doge_weight, prices["DOGE/USDT"], T0 + HOUR)
     source = HistoricalFundingSource()
     for symbol in prices:
         source.load_events(symbol, [FundingEvent(symbol, T0 + 8 * HOUR, 0.0001, None)])
@@ -415,10 +417,10 @@ def test_equity_counts_funding_of_open_positions(tmp_path, monkeypatch) -> None:
     bt._accrue_funding(T0 + 8 * HOUR)
     bt._record_equity(T0 + 8 * HOUR)
 
-    # цена стоит: эквити = начальные 10 000 + фандинг; комиссия входа списывается при закрытии
-    assert bt._mark_to_market_equity(T0 + 8 * HOUR) == pytest.approx(10_000.5)
+    # Цена стоит: 10 000 минус 5 USDT комиссии входа плюс 0.5 USDT фандинга.
+    assert bt._mark_to_market_equity(T0 + 8 * HOUR) == pytest.approx(9_995.5)
     row = bt._db.conn.execute("SELECT equity FROM equity ORDER BY ts_ms DESC LIMIT 1").fetchone()
-    assert row[0] == pytest.approx(10_000.5)
+    assert row[0] == pytest.approx(9_995.5)
 
 
 def test_equity_increment_matches_funding_computed_by_hand(tmp_path, monkeypatch) -> None:

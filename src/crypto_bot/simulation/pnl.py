@@ -110,8 +110,21 @@ class PnLTracker:
 
     def add_position(self, position: PaperPosition) -> None:
         """Add a position to the tracker."""
-        self.positions.append(position)
+        self.add_positions([position])
+
+    def add_positions(self, positions: list[PaperPosition]) -> None:
+        """Apply a batch after its position and trade rows have been committed."""
+        self.positions.extend(positions)
         self._update_equity()
+
+    def replace_positions(
+        self, before: list[PaperPosition], after: list[PaperPosition], timestamp: datetime,
+    ) -> None:
+        """Apply settled snapshots for a group without marking a half-closed book."""
+        replacements = {id(old): new for old, new in zip(before, after, strict=True)}
+        self.positions[:] = [replacements.get(id(p), p) for p in self.positions]
+        self._update_equity()
+        self.equity_history.append((timestamp, self.current_equity))
 
     def close_position(self, position: PaperPosition, exit_price: float, *,
                        closed_by: str | None = None, exit_fee_abs: float = 0.0) -> None:
@@ -133,16 +146,24 @@ class PnLTracker:
         self.peak_equity = max(self.peak_equity, self.current_equity)
 
     def realized_pnl(self) -> float:
-        """P&L of closed positions plus the funding credited to open ones.
+        """P&L of closed positions plus cash flows on open ones.
 
         Funding is cash exchanged at each settlement, so it is realized when it
         is credited, not when the position closes. Leaving it out made the
         equity of a funding strategy blind to its only income (F3).
         """
         closed = sum(p.pnl_abs or 0.0 for p in self.positions if p.is_closed)
-        return closed + sum(p.funding_abs for p in self.positions if p.is_open)
+        return closed + sum(p.funding_abs - p.entry_fee_abs for p in self.positions if p.is_open)
 
-    def mark_to_market(self, current_prices: dict[tuple[str, str], float]) -> float:
+    @property
+    def quote_balance(self) -> float:
+        """Available quote currency after buying the spot inventory."""
+        inventory_cost = sum(
+            p.entry_price * p.size for p in self.positions if p.is_open and p.market == "spot"
+        )
+        return self.initial_equity + self.realized_pnl() - inventory_cost
+
+    def mark_to_market(self, current_prices: dict) -> float:
         """Equity with open positions marked at ``current_prices``, funding included.
 
         Recomputed from ``initial_equity`` on every call. ``mark_to_market_equity``
@@ -240,12 +261,14 @@ class PnLTracker:
                 result.setdefault(p.symbol, set()).add(p.timeframe)
         return result
 
-    def unrealized_pnl(self, current_prices: dict[tuple[str, str], float]) -> float:
+    def unrealized_pnl(self, current_prices: dict) -> float:
         total = 0.0
         for pos in self.positions:
             if not pos.is_open:
                 continue
-            price = current_prices.get((pos.symbol, pos.timeframe))
+            price = current_prices.get(pos.price_key)
+            if price is None and pos.market == "linear":
+                price = current_prices.get((pos.symbol, pos.timeframe))
             if price is None:
                 continue
             if pos.side == Side.LONG:
@@ -254,7 +277,7 @@ class PnLTracker:
                 total += (pos.entry_price - price) * pos.size
         return total
 
-    def mark_to_market_equity(self, current_prices: dict[tuple[str, str], float]) -> float:
+    def mark_to_market_equity(self, current_prices: dict) -> float:
         return self.current_equity + self.unrealized_pnl(current_prices)
 
     def record_equity(self, timestamp: datetime, equity: float) -> None:

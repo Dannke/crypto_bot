@@ -56,7 +56,7 @@ def credit_funding(
         return []
     credits: list[FundingCredit] = []
     for position in positions:
-        if not position.is_open:
+        if not position.is_open or position.market != "linear":
             continue
         opened_ms = int(position.entry_time.timestamp() * 1000)
         credited_ms = max(opened_ms, position.funding_through_ms or opened_ms)

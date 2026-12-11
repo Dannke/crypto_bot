@@ -580,6 +580,9 @@ class SignalExecutor:
 
         return stats
 
+    def liquidation_cost(self, position: PaperPosition, mark: float) -> float:
+        return self._fees.calculate(position.size, mark, is_maker=False).fee_abs
+
     def close_all_positions(
         self,
         reason: str,
