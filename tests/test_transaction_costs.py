@@ -132,7 +132,8 @@ class TestLegacyCosts:
         )
         fees = {p.symbol: p.entry_fee_abs for p in ex.tracker.positions}
         assert fees["BTC/USDT"] == pytest.approx(5.0)
-        assert fees["ETH/USDT"] == pytest.approx(10.0)
+        # ETH sizes against 9,995 USDT after the BTC entry fee has been paid.
+        assert fees["ETH/USDT"] == pytest.approx(9.995)
         db.close()
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite, ulp
 
 from ..config.env import Config
 from ..config.schemas import RegimeConfig
@@ -56,7 +57,7 @@ from ..portfolio import (
 )
 from ..simulation.executor import SignalExecutor
 from ..simulation.pnl import PnLSummary, PnLTracker
-from ..simulation.portfolio_executor import PortfolioExecutor
+from ..simulation.portfolio_executor import PortfolioExecutionResult, PortfolioExecutor
 from ..storage.db import Database, Repositories
 from ..strategy.base import PortfolioStrategy
 from .historical_source import HistoricalCandleSource
@@ -90,6 +91,10 @@ class Backtester:
     equity recording are shared between both modes.
     """
 
+    # Funding history loaded before the window: the longest signal window over
+    # settlements in this project, 168 h (21 settlements at an 8 h interval).
+    FUNDING_LOOKBACK_MS = 168 * 3_600_000
+
     def __init__(
         self,
         config: Config,
@@ -106,6 +111,8 @@ class Backtester:
         strategy_mode: StrategyType | str = StrategyType.CANDIDATE,
         portfolio_limits: PortfolioRiskLimits | None = None,
         regime_config: RegimeConfig | None = None,
+        funding_source: HistoricalFundingSource | None = None,
+        instrument_cache: InstrumentCache | None = None,
     ) -> None:
         self._config = config
         self._symbols = [symbols] if isinstance(symbols, str) else symbols
@@ -137,6 +144,13 @@ class Backtester:
 
         # Emergency drawdown halt flag (sticky - once triggered, never re-triggers)
         self._emergency_halt_triggered = False
+        self.min_margin_buffer: float | None = None
+        self.min_quote_balance: float | None = None
+        self.group_stop_count = 0
+        self._pair_margin = {
+            symbol: (rates.collateral_ratio, rates.maintenance_margin)
+            for symbol, rates in config.settings.risk.pair_margin.items()
+        }
 
         settings = config.settings
         quote = settings.universe.quote.upper()
@@ -163,10 +177,21 @@ class Backtester:
         self._repos = Repositories(self._db)
         self._builder: FeatureBuilder = builder_from_settings(settings)
         self._source = source or HistoricalCandleSource(self._repos.candles)
-        # Funding source for accruing funding payments on positions
-        self._funding_source = HistoricalFundingSource(FundingRepository(self._db))
-        # R0.4: Instrument cache for qty rounding and minNotional checks (built lazily)
-        self._instrument_cache: InstrumentCache | None = None
+        # Фандинг — из переданного источника, как свечи из source: walk-forward
+        # строит его по БД данных. Без источника — БД прогона. Раньше вариант был
+        # один, БД прогона, а walk-forward создаёт её пустой: в окнах не было ни
+        # одного события фандинга (F0).
+        self._funding_given = funding_source is not None
+        self._funding_source = (
+            funding_source
+            if funding_source is not None
+            else HistoricalFundingSource(FundingRepository(self._db))
+        )
+        # R0.4: Instrument cache for qty rounding, minNotional and launch checks.
+        # A research run passes a snapshot (InstrumentCache.from_snapshot); without
+        # one the live 24-hour cache is built on run, and the admitted universe
+        # depends on the day of the run (backlog item 3).
+        self._instrument_cache: InstrumentCache | None = instrument_cache
         # R4: Regime config for portfolio fusion
         self._regime_config = regime_config
 
@@ -190,7 +215,7 @@ class Backtester:
             )
             # Instrument cache will be set in run_async before use
             self._executor = PortfolioExecutor(
-                config, self._repos, PnLTracker(), instrument_cache=None
+                config, self._repos, PnLTracker(), instrument_cache=instrument_cache,
             )
             # Market-snapshot strategies (e.g. cross_sectional_momentum_v0)
             # evaluate closed bars via ``evaluate_market`` and rebalance on a
@@ -250,24 +275,174 @@ class Backtester:
             if start_ms <= ts <= end_ms
         )
 
-    def _record_equity(self, as_of: int) -> None:
-        current_prices: dict[tuple[str, str], float] = {}
+    def _open_position_prices(self, as_of: int) -> dict[tuple[str, str, str], float]:
+        """Last closed bar of each open position's market."""
+        prices: dict[tuple[str, str, str], float] = {}
         for pos in self._executor.tracker.positions:
             if not pos.is_open:
                 continue
-            chk = self._source.slice(as_of, pos.symbol, pos.timeframe)
+            chk = self._source.slice(as_of, pos.symbol, pos.timeframe, market=pos.market)
             if chk:
-                current_prices[(pos.symbol, pos.timeframe)] = chk[-1].close
+                prices[pos.price_key] = chk[-1].close
+            elif pos.leg_group is not None:
+                raise ValueError(f"no closed {pos.market} bar for pair {pos.leg_group}")
+        return prices
+
+    def _mark_to_market_equity(self, as_of: int, *, terminal: bool = False) -> float:
+        """Equity at ``as_of``: open positions at the last closed bar, funding included."""
+        marks = self._open_position_prices(as_of)
         tracker = self._executor.tracker
-        realized_pnl = sum(p.pnl_abs or 0.0 for p in tracker.positions if p.is_closed)
-        equity_now = tracker.initial_equity + realized_pnl + tracker.unrealized_pnl(current_prices)
-        tracker.record_equity(
+        equity = tracker.mark_to_market(marks)
+        if terminal:
+            equity -= sum(
+                self._executor.liquidation_cost(p, marks.get(p.price_key, p.entry_price))
+                for p in tracker.positions if p.is_open
+            )
+        return equity
+
+    def _record_equity(self, as_of: int, *, terminal: bool = False) -> None:
+        equity_now = self._mark_to_market_equity(as_of, terminal=terminal)
+        self._executor.tracker.record_equity(
             datetime.fromtimestamp(as_of / 1000, tz=UTC), equity_now,
         )
         self._repos.equity.insert(
             currency=self._quote, equity=equity_now,
-            drawdown_pct=0.0, mode=Mode.PAPER, ts_ms=as_of,
+            drawdown_pct=self._drawdown_pct(equity_now) if self._pair_margin else 0.0,
+            mode=Mode.PAPER, ts_ms=as_of,
         )
+
+    def _pair_prices(self, symbol: str, timeframe: str, as_of: int) -> dict[str, float]:
+        prices = {}
+        for market in ("spot", "linear"):
+            bars = self._source.slice(as_of, symbol, timeframe, limit=1, market=market)
+            if bars and bars[-1].timestamp + timeframe_to_seconds(timeframe) * 1000 == as_of:
+                prices[market] = bars[-1].close
+        return prices
+
+    def open_pair(self, symbol: str, timeframe: str, as_of: int) -> PortfolioExecutionResult:
+        """Execute a two-market entry at this tick's closed prices."""
+        if not isinstance(self._executor, PortfolioExecutor):
+            raise ValueError("pair execution requires portfolio mode")
+        if self._pair_margin and (symbol not in self._pair_margin or timeframe != "1h"):
+            raise ValueError(f"missing 1h pair margin settings for {symbol} {timeframe}")
+        return self._executor.open_pair(
+            symbol, timeframe, self._pair_prices(symbol, timeframe, as_of),
+            timestamp_ms=as_of, equity=self._mark_to_market_equity(as_of),
+        )
+
+    def close_pair(self, leg_group: str, as_of: int, *, reason: str = "rebalance") -> dict[str, float | int]:
+        """Execute both exits together at the close of this tick."""
+        if not isinstance(self._executor, PortfolioExecutor):
+            raise ValueError("pair execution requires portfolio mode")
+        leg = next((p for p in self._executor.tracker.positions if p.is_open and p.leg_group == leg_group), None)
+        if leg is None:
+            return {"closed": 0, "closed_pnl": 0.0}
+        return self._executor.close_pair(
+            leg_group, self._pair_prices(leg.symbol, leg.timeframe, as_of),
+            closed_at_ms=as_of, reason=reason,
+        )
+
+    def _drawdown_pct(self, equity: float) -> float:
+        peak = self._executor.tracker.peak_equity
+        return 100.0 * ((peak - equity) / peak) if peak > 0 and equity < peak else 0.0
+
+    def _halt_account(
+        self, reason: str, as_of: int, marks: dict[tuple[str, str, str], float],
+    ) -> None:
+        current_prices: dict[str, dict[str, float]] = {}
+        for (symbol, tf, market), price in marks.items():
+            if market == "linear":
+                current_prices.setdefault(symbol, {})[tf] = price
+        if isinstance(self._executor, PortfolioExecutor):
+            self._executor.close_all_positions(
+                reason, current_prices, closed_at_ms=as_of, market_prices=marks,
+            )
+        else:
+            self._executor.close_all_positions(reason, current_prices, closed_at_ms=as_of)
+        self._emergency_halt_triggered = True
+        self._executor.emergency_halt = True
+        logger.warning("bt: account halted at %d: %s", as_of, reason)
+
+    def _check_drawdown(self, as_of: int, marks: dict[tuple[str, str, str], float]) -> None:
+        if self._emergency_halt_triggered:
+            return
+        current = self._executor.tracker.mark_to_market(marks)
+        if self._drawdown_pct(current) >= self._config.settings.risk.emergency_drawdown_pct:
+            self._halt_account("emergency_drawdown", as_of, marks)
+
+    def _check_pair_risk(self, as_of: int, *, intrabar: bool) -> None:
+        """Check K1 before decisions and evaluate new fills only at their close."""
+        if self._emergency_halt_triggered or not isinstance(self._executor, PortfolioExecutor):
+            return
+        marks: dict[tuple[str, str, str], float] = {}
+        stress: dict[tuple[str, str, str], float] = {}
+        for leg in self._executor.tracker.positions:
+            if not leg.is_open:
+                continue
+            bars = self._source.slice(as_of, leg.symbol, leg.timeframe, limit=1, market=leg.market)
+            if not bars or bars[-1].timestamp + 3_600_000 != as_of:
+                raise ValueError(f"missing {leg.market} 1h bar for {leg.symbol} at {as_of}")
+            bar = bars[-1]
+            if not (0 < bar.low <= bar.close <= bar.high and isfinite(bar.high)):
+                raise ValueError(f"invalid {leg.market} 1h bar for {leg.symbol} at {as_of}")
+            marks[leg.price_key] = bar.close
+            extreme = bar.low if leg.side == Side.LONG else bar.high
+            stress[leg.price_key] = extreme if intrabar else bar.close
+
+        if stress:
+            account = self._executor.pair_account(stress, self._pair_margin)
+            cash = account.quote_balance
+            buffer = account.margin_buffer
+            if self.min_quote_balance is None or cash < self.min_quote_balance:
+                self.min_quote_balance = cash
+            # При взаимном погашении крупных сумм на границе возможна ошибка округления.
+            if abs(buffer) <= 8 * ulp(max(abs(cash), account.gross_exposure)):
+                buffer = 0.0
+            if self.min_margin_buffer is None or buffer < self.min_margin_buffer:
+                self.min_margin_buffer = buffer
+            if buffer <= 0:
+                self._halt_account("liquidation", as_of, stress)
+                return
+        self._check_drawdown(as_of, marks)
+        if not self._emergency_halt_triggered:
+            stopped = self._executor.stop_losing_pairs(marks, as_of)
+            self.group_stop_count += stopped
+            if stopped:
+                # Комиссии и проскальзывание выхода тоже могут пересечь порог счёта.
+                self._check_drawdown(as_of, marks)
+
+    def _load_funding(self) -> None:
+        """Load the run DB's funding events, ``FUNDING_LOOKBACK_MS`` before the window.
+
+        A source handed in by the caller is already loaded and is left as is.
+        """
+        if self._funding_given:
+            return
+        for sym in self._symbols:
+            try:
+                self._funding_source.load_from_repo(
+                    sym, self._start_ms - self.FUNDING_LOOKBACK_MS, self._end_ms,
+                )
+            except Exception as exc:
+                logger.info("bt: cannot load funding for %s — %s", sym, exc)
+
+    def _price_at(self, symbol: str, timeframe: str, ts_ms: int) -> float:
+        """Close of the bar ending at or before ``ts_ms`` — the price at a funding settlement."""
+        bars = self._source.slice(ts_ms, symbol, timeframe, limit=1)
+        if not bars:
+            raise ValueError(
+                f"no {symbol} {timeframe} bar closed by {ts_ms} to price a funding settlement"
+            )
+        return bars[-1].close
+
+    def _accrue_funding(self, as_of: int) -> None:
+        """Credit open positions with the settlements up to ``as_of``.
+
+        The first step of a tick, before the drawdown stop and any decision: a
+        position closed on the tick ``τ`` still receives the settlement ``τ``,
+        one opened on it does not, and the stop sees the funding.
+        """
+        self._executor.accrue_funding(self._funding_source, as_of, self._price_at)
 
     async def run_async(self) -> PnLSummary:
         """Execute the replay loop asynchronously."""
@@ -282,9 +457,14 @@ class Backtester:
             for sym in self._symbols:
                 self._repos.positions.delete_for_symbol(sym)
 
-            # R0.4: Build instrument cache for portfolio mode
+            # R0.4: Instrument cache for portfolio mode — the one passed in, else the live one
             if self._mode == StrategyType.PORTFOLIO:
-                self._instrument_cache = await build_instrument_cache(self._config)
+                if self._instrument_cache is None:
+                    logger.warning(
+                        "bt: instrument specs from the live 24 h cache — the admitted "
+                        "universe depends on the day of the run; pass a snapshot"
+                    )
+                    self._instrument_cache = await build_instrument_cache(self._config)
                 # Set it on the executor
                 self._executor._instrument_cache = self._instrument_cache
 
@@ -298,22 +478,36 @@ class Backtester:
                         except (AssertionError, Exception) as exc:
                             logger.info("bt: cannot load %s %s — %s", sym, tf, exc)
 
-            # Load funding data for all test symbols
-            for sym in self._symbols:
-                try:
-                    self._funding_source.load_from_repo(sym, self._start_ms, self._end_ms)
-                except Exception as exc:
-                    logger.info("bt: cannot load funding for %s — %s", sym, exc)
+            if self._pair_margin:
+                if self._mode != StrategyType.PORTFOLIO or self._timeframes != ["1h"]:
+                    raise ValueError("pair margin requires portfolio replay on 1h candles")
+                for symbol in self._symbols:
+                    if symbol not in self._pair_margin:
+                        raise ValueError(f"missing pair margin settings for {symbol}")
+                    if not self._source.is_loaded(symbol, "1h", market="spot"):
+                        await self._source.load_all_async(symbol, "1h", market="spot")
+            self._load_funding()
 
             # Unified clock: ticks on every bar close across ALL timeframes
             unified_clock = self._build_unified_clock(
                 self._symbols[0], self._timeframes,
                 self._start_ms, self._end_ms,
             )
+            if self._pair_margin:
+                hour = 3_600_000
+                first = self._start_ms + (-self._start_ms % hour)
+                expected = range(first, self._end_ms + 1, hour)
+                if [ts for ts, _ in unified_clock] != list(expected):
+                    raise ValueError(f"missing linear 1h bar in replay clock for {self._symbols[0]}")
             fastest_tf = min(self._timeframes, key=lambda tf: timeframe_to_seconds(tf))
+            terminal_tick = unified_clock[-1][0] if unified_clock else None
 
             bar_count = 0
             for as_of, fired_tfs in unified_clock:
+                # 0. Funding settlements up to this tick, before anything decides
+                self._accrue_funding(as_of)
+                if self._pair_margin:
+                    self._check_pair_risk(as_of, intrabar=True)
                 try:
                     # 1. Build features for ALL symbols (needed for correlation),
                     #    but only pass fired TFs into the pipeline
@@ -365,7 +559,7 @@ class Backtester:
                         if self._mode == StrategyType.PORTFOLIO and self._market_strategy:
                             pass  # market strategies rebalance without features
                         else:
-                            self._record_equity(as_of)
+                            self._record_equity(as_of, terminal=as_of == terminal_tick)
                             bar_count += 1
                             continue
                 except Exception as exc:
@@ -373,35 +567,8 @@ class Backtester:
                     bar_count += 1
                     continue
 
-                # Emergency drawdown check FIRST — before pipeline (sticky halt)
-                # Uses mark-to-market equity with THIS tick's bar close so we
-                # catch intrabar equity drops BEFORE SL/TP fires at the same
-                # timestamp.
-                tracker = self._executor.tracker
-                peak = tracker.peak_equity
-                mtm_prices: dict[tuple[str, str], float] = {}
-                for pos in tracker.positions:
-                    if pos.is_open:
-                        chk = self._source.slice(as_of, pos.symbol, pos.timeframe)
-                        if chk:
-                            mtm_prices[(pos.symbol, pos.timeframe)] = chk[-1].close
-                realized_pnl = sum(p.pnl_abs or 0.0 for p in tracker.positions if p.is_closed)
-                current = tracker.initial_equity + realized_pnl + tracker.unrealized_pnl(mtm_prices)
-                if (not self._emergency_halt_triggered and peak > 0 and current < peak):
-                    dd_pct = (peak - current) / peak * 100.0
-                    if dd_pct >= self._config.settings.risk.emergency_drawdown_pct:
-                        self._emergency_halt_triggered = True
-                        self._executor.emergency_halt = True
-                        logger.warning(
-                            "bt: emergency drawdown %.2f%% >= %.2f%% — closing ALL positions (halt sticky)",
-                            dd_pct, self._config.settings.risk.emergency_drawdown_pct,
-                        )
-                        current_prices: dict[str, dict[str, float]] = {}
-                        for (sym, tf), price in mtm_prices.items():
-                            current_prices.setdefault(sym, {})[tf] = price
-                        self._executor.close_all_positions(
-                            "emergency_drawdown", current_prices, closed_at_ms=as_of,
-                        )
+                if not self._pair_margin:
+                    self._check_drawdown(as_of, self._open_position_prices(as_of))
 
                 # Post-only: заявки, размещённые на прошлых барах, получают шанс
                 # исполниться на текущем — до того, как будет принято новое
@@ -419,9 +586,12 @@ class Backtester:
                     except Exception as exc:
                         logger.exception("bt: pipeline failed at ts=%d: %s", as_of, exc)
 
+                if self._pair_margin:
+                    self._check_pair_risk(as_of, intrabar=False)
+
                 # SL/TP for ALL open positions
                 for pos in list(self._executor.tracker.positions):
-                    if not pos.is_open:
+                    if not pos.is_open or pos.leg_group is not None:
                         continue
                     price_tf = fastest_tf if fastest_tf in self._timeframes else pos.timeframe
                     if not self._source.is_loaded(pos.symbol, price_tf):
@@ -436,14 +606,15 @@ class Backtester:
                             bar_timestamp_ms=as_of,
                         )
 
-                # Accrue funding for all open positions
-                self._executor.accrue_funding(self._funding_source, as_of)
-
-                # Record equity on every tick
-                self._record_equity(as_of)
+                # Record equity on every tick (funding was credited at step 0)
+                self._record_equity(as_of, terminal=as_of == terminal_tick)
                 bar_count += 1
 
-
+            if self._pair_margin:
+                logger.info(
+                    "bt: group stops=%d min margin buffer=%s USDT min cash=%s USDT",
+                    self.group_stop_count, self.min_margin_buffer, self.min_quote_balance,
+                )
             summary = self._executor.tracker.get_summary()
             closed_positions = [p for p in self._executor.tracker.positions if p.is_closed]
             logger.info(
@@ -698,7 +869,7 @@ class Backtester:
             exit_reasons[(symbol, timeframe)] = reason
 
         for paper_pos in list(self._executor.tracker.positions):
-            if not paper_pos.is_open:
+            if not paper_pos.is_open or paper_pos.leg_group is not None:
                 continue
             if (paper_pos.symbol, paper_pos.side) in desired:
                 continue

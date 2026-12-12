@@ -1,28 +1,12 @@
 """Sync seed historical OHLCV from exchange into local SQLite DB (uses ccxt sync, bypasses aiodns issue)."""
 from __future__ import annotations
 
-import argparse
-import sys
-from dataclasses import replace as dataclass_replace
-from datetime import datetime
-from pathlib import Path
+from contextlib import closing
 
-from crypto_bot.config.settings import load_settings
-from crypto_bot.core.types import Candle
 from crypto_bot.data.exchange_sync import MarketDataClientSync
-from crypto_bot.storage.db import Database, Repositories
-
-
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Seed historical OHLCV data from exchange (sync)")
-    parser.add_argument("symbol", help="Trading pair (e.g. BTC/USDT)")
-    parser.add_argument("timeframe", help="Timeframe (e.g. 1h, 4h, 1d)")
-    parser.add_argument("--start", default=None, help="Start datetime (ISO format, e.g. 2024-01-01)")
-    parser.add_argument("--end", default=None, help="End datetime (ISO format)")
-    parser.add_argument("--network", default="mainnet", choices=["mainnet", "testnet", "auto"],
-                        help="Exchange network (default: mainnet)")
-    parser.add_argument("--config", default="config/settings.yaml", help="Path to settings YAML")
-    return parser.parse_args()
+from crypto_bot.simulation.seed_history import parse_seed_args, seed_config, store_page
+from crypto_bot.simulation.time_window import resolve_utc_window
+from crypto_bot.storage.db import CandleRepository, Database
 
 
 def _run(
@@ -33,60 +17,21 @@ def _run(
     network: str = "mainnet",
     config_path: str = "config/settings.yaml",
 ) -> None:
-    config = load_settings(yaml_path=Path(config_path))
-
-    if network == "mainnet":
-        new_env = config.env.model_copy(update={"exchange_sandbox": False})
-        config = dataclass_replace(config, env=new_env)
-    elif network == "testnet":
-        new_env = config.env.model_copy(update={"exchange_sandbox": True})
-        config = dataclass_replace(config, env=new_env)
-
-    now = datetime.now()
-    end_ms = int(datetime.fromisoformat(end).timestamp() * 1000) if end else int(now.timestamp() * 1000)
-    start_ms = int(datetime.fromisoformat(start).timestamp() * 1000) if start else end_ms - 30 * 86400 * 1000
-
-    db = Database(config.settings.storage.db_path)
-    repos = Repositories(db)
-    limit = 200
-
+    since, end_ms = resolve_utc_window(start, end, default_days=30)
+    config = seed_config(config_path, network)
     total = 0
-    since = start_ms
-
-    with MarketDataClientSync(config) as client:
-        while since < end_ms:
-            raw = client.fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
-            if not raw:
-                break
-
-            candles = []
-            for r in raw:
-                ts = int(r[0])
-                if ts > end_ms:
-                    break
-                candles.append(Candle(
-                    timestamp=ts, open=float(r[1]), high=float(r[2]),
-                    low=float(r[3]), close=float(r[4]), volume=float(r[5]),
-                ))
-
-            if not candles:
-                break
-
-            inserted = repos.candles.upsert_many(symbol, timeframe, candles)
-            total += inserted
-
-            last_ts = candles[-1].timestamp
-            since = last_ts + 1
-            last_dt = datetime.fromtimestamp(last_ts / 1000)
-
-            print(f"  {len(candles):>3} candles, {inserted} inserted, up to {last_dt}")
-
+    with closing(Database(config.settings.storage.db_path)) as db:
+        repo = CandleRepository(db)
+        with MarketDataClientSync(config) as client:
+            while since <= end_ms:
+                raw = client.fetch_ohlcv(symbol, timeframe, limit=200, since=since)
+                since, inserted = store_page(repo, symbol, timeframe, raw, since, end_ms)
+                total += inserted
     print(f"Done: {total} candles seeded for {symbol} {timeframe}")
-    db.close()
 
 
 def main() -> None:
-    args = _parse_args()
+    args = parse_seed_args()
     _run(
         symbol=args.symbol,
         timeframe=args.timeframe,

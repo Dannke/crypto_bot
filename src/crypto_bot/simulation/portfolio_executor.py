@@ -12,25 +12,47 @@ R0.4: Integrates instrument specs for qty rounding (qtyStep) and minNotionalValu
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Decimal
+from math import isclose, isfinite
 from typing import Any
 
 from ..config.env import Config
 from ..core.enums import Mode, OrderType, Side, TradeStatus
 from ..core.logging_setup import get_logger
-from ..core.types import Position
-from ..data.funding import FundingEvent, HistoricalFundingSource
+from ..core.types import DecisionRecord, Position
+from ..data.funding import HistoricalFundingSource
 from ..data.instruments import InstrumentCache
 from ..execution.costs import CompositeCostModel, ExecutionCostModel
 from ..portfolio import PositionIntent
 from ..simulation.executor import _resolve_tf_tp
+from ..simulation.fees import FeeSchedule
+from ..simulation.funding_accrual import PriceAt, credit_funding
 from ..simulation.paper_position import PaperPosition
 from ..simulation.pnl import PnLTracker
 from ..simulation.sl_tp import SLTPCalculator
 from ..storage.db import Repositories
 
 logger = get_logger(__name__)
+
+# Non-VIP fees as verified on 2026-09-26, funding/basis registration §6 and Appendix B.
+PAIR_FEES = {"spot": FeeSchedule(), "linear": FeeSchedule(maker_fee_pct=0.02, taker_fee_pct=0.055)}
+PAIR_SLIPPAGE = 2 / 10_000
+PAIR_CASH_RESERVE = 0.05
+PAIR_FUNDING_COSTS = CompositeCostModel.bybit_perp_default()
+
+
+def pair_taker_price(mark: float, side: Side) -> float:
+    return mark * (1 + PAIR_SLIPPAGE if side == Side.LONG else 1 - PAIR_SLIPPAGE)
+
+
+def pair_exit_cost(position: PaperPosition, mark: float) -> tuple[float, float]:
+    side = Side.SHORT if position.side == Side.LONG else Side.LONG
+    price = pair_taker_price(mark, side)
+    return price, position.size * price * PAIR_FEES[position.market].taker_fee_pct / 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +64,23 @@ class PortfolioExecutionResult:
     symbol: str
     size: float = 0.0
     entry_price: float = 0.0
+    leg_group: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PairAccountState:
+    """Quote balance, equity and margin for the marked two-market book."""
+
+    quote_balance: float
+    equity: float
+    collateral: float
+    maintenance_margin: float
+    gross_exposure: float
+    net_exposure: float
+
+    @property
+    def margin_buffer(self) -> float:
+        return self.collateral - self.maintenance_margin
 
 
 class PortfolioExecutor:
@@ -66,6 +105,7 @@ class PortfolioExecutor:
         # Defaults to the legacy-equivalent fee + slippage model (TASK 5).
         self._costs: ExecutionCostModel = cost_model or CompositeCostModel.legacy_default()
         self._emergency_halt = False
+        self._group_stopped_at: dict[str, int] = {}
         self._instrument_cache = instrument_cache
         # Track rejected intents for renormalization
         self._rejected_intents: list[PositionIntent] = []
@@ -114,6 +154,212 @@ class PortfolioExecutor:
     def clear_rejected_intents(self) -> None:
         """Clear rejected intents for the next rebalance cycle."""
         self._rejected_intents.clear()
+
+    def open_pair(
+        self, symbol: str, timeframe: str, prices: Mapping[str, float], *, timestamp_ms: int,
+        equity: float | None = None,
+    ) -> PortfolioExecutionResult:
+        """Buy spot and short the perpetual in one transaction at closed-bar prices."""
+        at = datetime.fromtimestamp(timestamp_ms / 1000, UTC)
+
+        def reject(message: str) -> PortfolioExecutionResult:
+            self._repos.decisions.insert(DecisionRecord(
+                timestamp=at, symbol=symbol, timeframe=timeframe, accepted=False,
+                reason=None, detail=message, outcome="no_position",
+            ))
+            return PortfolioExecutionResult(False, message, symbol)
+
+        if self._emergency_halt:
+            return reject("pair: emergency drawdown halt active")
+        stopped_at = self._group_stopped_at.get(symbol)
+        if stopped_at is not None and (
+            timestamp_ms <= stopped_at or timestamp_ms % 86_400_000 != 3_600_000
+        ):
+            return reject("pair: wait for the next 01:00 UTC decision after group stop")
+        opened = [p for p in self._tracker.positions if p.is_open]
+        if len(opened) + 2 > self._settings.risk.max_open_positions:
+            return reject("pair: max open positions reached")
+        if self._repos.positions.open_exists(symbol):
+            return reject("pair: symbol already has an open position")
+
+        group = f"{symbol}:{timeframe}:{timestamp_ms}"
+        if any(p.leg_group == group for p in self._tracker.positions):
+            return reject("pair: already executed on this tick")
+        cache = self._instrument_cache
+        if cache is None:
+            return reject("pair: instrument specifications required")
+        for market in ("spot", "linear"):
+            price = prices.get(market)
+            if price is None or not isfinite(price) or price <= 0:
+                return reject(f"pair: missing or invalid {market} price")
+            if not cache.is_tradable(symbol, market, at_ms=timestamp_ms):
+                return reject(f"pair: {market} instrument unavailable")
+
+        spot = cache.get_spec(symbol, "spot")
+        if spot is None or spot.qty_step <= 0:
+            return reject("pair: spot quantity step required")
+        perp = cache.get_spec(symbol, "linear")
+        if perp is None or perp.qty_step <= 0:
+            return reject("pair: linear quantity step required")
+        spot_entry = pair_taker_price(prices["spot"], Side.LONG)
+        linear_entry = pair_taker_price(prices["linear"], Side.SHORT)
+        equity = self._tracker.current_equity if equity is None else equity
+        spot_rate = Decimal(str(PAIR_FEES["spot"].taker_fee_pct)) / 100
+        linear_rate = PAIR_FEES["linear"].taker_fee_pct / 100
+        cash = self._tracker.quote_balance - equity * PAIR_CASH_RESERVE
+        cost_per_coin = spot_entry / float(1 - spot_rate) + linear_entry * linear_rate
+        qty = cache.round_qty_down(symbol, min(equity * (1 - PAIR_CASH_RESERVE) / (2 * spot_entry), cash / cost_per_coin))
+        if qty <= 0 or not cache.check_min_notional(symbol, qty, linear_entry, "linear"):
+            return reject("pair: linear quantity below minimum or insufficient USDT reserve")
+        step = Decimal(str(spot.qty_step))
+        purchased = (Decimal(str(qty)) / ((1 - spot_rate) * step)).to_integral_value(rounding=ROUND_CEILING) * step
+        inventory = float(purchased * (1 - spot_rate))
+        spot_fee = float(purchased * spot_rate) * spot_entry
+        linear_fee = qty * linear_entry * linear_rate
+        if not cache.check_min_notional(symbol, float(purchased), spot_entry, "spot"):
+            return reject("pair: spot quantity below minimum")
+        if float(purchased) * spot_entry + linear_fee > cash + 1e-9:
+            return reject("pair: insufficient USDT reserve after rounding")
+
+        legs = [
+            PaperPosition(symbol, timeframe, Side.LONG, inventory, spot_entry, 0.0, 0.0,
+                          entry_time=at, entry_fee_abs=spot_fee, market="spot", leg_group=group),
+            PaperPosition(symbol, timeframe, Side.SHORT, qty, linear_entry, 0.0, 0.0,
+                          entry_time=at, entry_fee_abs=linear_fee, market="linear", leg_group=group),
+        ]
+        try:
+            with self._repos.db.transaction() as conn:
+                for leg, filled in zip(legs, (float(purchased), qty), strict=True):
+                    leg.position_id = self._repos.positions.insert(
+                        symbol=symbol, timeframe=timeframe, side=leg.side, size=leg.size,
+                        entry_price=leg.entry_price, stop=0.0, take=0.0, mode=Mode.PAPER,
+                        opened_at_ms=timestamp_ms, market=leg.market, leg_group=group, conn=conn,
+                    )
+                    self._repos.trades.insert(
+                        position_id=leg.position_id, symbol=symbol, side=leg.side,
+                        order_type=OrderType.MARKET, size=filled, price=leg.entry_price,
+                        mode=Mode.PAPER, market=leg.market, conn=conn, ts_ms=timestamp_ms,
+                    )
+                self._repos.decisions.insert(DecisionRecord(
+                    timestamp=at, symbol=symbol, timeframe=timeframe, accepted=True,
+                    reason=None, detail=f"pair opened {group}", outcome="position_opened",
+                ), conn=conn)
+        except sqlite3.IntegrityError:
+            return reject("pair: a leg failed persistence; both legs rolled back")
+        self._tracker.add_positions(legs)
+        return PortfolioExecutionResult(True, "pair opened", symbol, qty, linear_entry, group)
+
+    def close_pair(
+        self, leg_group: str, prices: Mapping[str, float], *, closed_at_ms: int,
+        reason: str = "rebalance",
+    ) -> dict[str, Any]:
+        """Close both legs or roll back the transaction and keep the open book."""
+        legs = [p for p in self._tracker.positions if p.is_open and p.leg_group == leg_group]
+        if not legs:
+            return {"closed": 0, "closed_pnl": 0.0}
+        if len(legs) != 2 or {p.market for p in legs} != {"spot", "linear"}:
+            raise ValueError(f"incomplete pair {leg_group}")
+        at = datetime.fromtimestamp(closed_at_ms / 1000, UTC)
+
+        def reject(message: str) -> ValueError:
+            self._repos.decisions.insert(DecisionRecord(
+                timestamp=at, symbol=legs[0].symbol, timeframe=legs[0].timeframe,
+                accepted=False, reason=None, detail=message,
+            ))
+            return ValueError(message)
+
+        closed = []
+        for leg in legs:
+            mark = prices.get(leg.market)
+            if mark is None or not isfinite(mark) or mark <= 0 or leg.position_id is None:
+                raise reject(f"missing {leg.market} fill or position for pair {leg_group}")
+            exit_price, fee = pair_exit_cost(leg, mark)
+            result = replace(leg)
+            result.close(exit_price, at, closed_by=reason, exit_fee_abs=fee)
+            closed.append(result)
+
+        try:
+            with self._repos.db.transaction() as conn:
+                for leg in closed:
+                    assert leg.position_id is not None and leg.exit_price is not None
+                    if not self._repos.positions.close(
+                        leg.position_id, closed_by=reason, exit_price=leg.exit_price,
+                        pnl_pct=leg.pnl_pct, closed_at_ms=closed_at_ms, conn=conn,
+                    ):
+                        raise ValueError(f"position {leg.position_id} is not open in the journal")
+                    self._repos.trades.insert(
+                        position_id=leg.position_id, symbol=leg.symbol,
+                        side=Side.SHORT if leg.side == Side.LONG else Side.LONG,
+                        order_type=OrderType.MARKET, size=leg.size, price=leg.exit_price,
+                        mode=Mode.PAPER, market=leg.market, conn=conn, ts_ms=closed_at_ms,
+                    )
+        except (sqlite3.IntegrityError, ValueError) as exc:
+            raise reject(f"pair close rolled back: {exc}") from exc
+        self._tracker.replace_positions(legs, closed)
+        if reason == "group_stop":
+            self._group_stopped_at[legs[0].symbol] = closed_at_ms
+        return {"closed": len(closed), "closed_pnl": sum(leg.pnl_abs or 0.0 for leg in closed)}
+
+    def stop_losing_pairs(
+        self, prices: Mapping[tuple[str, str, str], float], as_of: int,
+    ) -> int:
+        """Stop groups at the close, relative to their opening spot notional."""
+        threshold = self._settings.risk.group_stop_fraction
+        if threshold is None:
+            return 0
+        groups: dict[str, list[PaperPosition]] = {}
+        for leg in self._tracker.positions:
+            if leg.is_open and leg.leg_group is not None:
+                groups.setdefault(leg.leg_group, []).append(leg)
+        stopped = 0
+        for group, legs in groups.items():
+            spot = next(leg for leg in legs if leg.market == "spot")
+            limit = threshold * spot.size * spot.entry_price
+            pnl = sum(
+                leg.unrealized_pnl_abs(prices[leg.price_key]) + leg.funding_abs - leg.entry_fee_abs
+                for leg in legs
+            )
+            if -pnl >= limit or isclose(-pnl, limit, rel_tol=1e-12, abs_tol=1e-12):
+                self.close_pair(
+                    group, {leg.market: prices[leg.price_key] for leg in legs},
+                    closed_at_ms=as_of, reason="group_stop",
+                )
+                stopped += 1
+        return stopped
+
+    def pair_account(
+        self, prices: Mapping[tuple[str, str, str], float],
+        margin: Mapping[str, tuple[float, float]],
+    ) -> PairAccountState:
+        """Mark K1 at the supplied prices, including intrabar extremes if supplied."""
+        cash = self._tracker.quote_balance
+        equity = collateral = cash
+        maintenance = gross = net = 0.0
+        for leg in self._tracker.positions:
+            if not leg.is_open:
+                continue
+            mark = prices[leg.price_key]
+            collateral_ratio, maintenance_rate = margin[leg.symbol]
+            notional = leg.size * mark
+            gross += notional
+            net += notional if leg.side == Side.LONG else -notional
+            if leg.market == "spot":
+                equity += notional
+                collateral += notional * collateral_ratio
+            else:
+                pnl = leg.unrealized_pnl_abs(mark)
+                equity += pnl
+                collateral += pnl
+                maintenance += notional * maintenance_rate
+        return PairAccountState(cash, equity, collateral, maintenance, gross, net)
+
+    def liquidation_cost(self, position: PaperPosition, mark: float) -> float:
+        if position.leg_group is not None:
+            exit_price, fee = pair_exit_cost(position, mark)
+            return abs(mark - exit_price) * position.size + fee
+        side = Side.SHORT if position.side == Side.LONG else Side.LONG
+        fill = self._costs.calculate(position.size, mark, side, is_maker=False, spread_pct=0.0)
+        return fill.slippage_abs + fill.fee_abs
 
     def handle_selected(self, report, *, current_prices: dict | None = None):
         """Compatibility stub for candidate-mode interface (not used in portfolio mode)."""
@@ -164,8 +410,11 @@ class PortfolioExecutor:
                 False, f"position already open for {intent.symbol} {tf}", intent.symbol
             )
 
-        # R0.4: Fail closed for symbols without instrument specs
-        if self._instrument_cache is not None and not self._instrument_cache.is_tradable_linear_perpetual(intent.symbol):
+        # R0.4: Fail closed for symbols without instrument specs, and before an
+        # instrument's launch: a spec is today's, the tick may be years earlier
+        if self._instrument_cache is not None and not self._instrument_cache.is_tradable_linear_perpetual(
+            intent.symbol, at_ms=timestamp_ms,
+        ):
             self._rejected_intents.append(intent)
             return PortfolioExecutionResult(
                 False, f"symbol {intent.symbol} not tradable or missing instrument spec", intent.symbol
@@ -260,6 +509,7 @@ class PortfolioExecutor:
             take_profit=levels.take_profit,
             entry_time=datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC),
             entry_fee_abs=entry_fee_abs,
+            position_id=position_id,
         )
         self._tracker.add_position(position)
 
@@ -299,6 +549,8 @@ class PortfolioExecutor:
                 take=paper_pos.take_profit,
                 opened_at=paper_pos.entry_time,
                 status=paper_pos.status,
+                market=paper_pos.market,
+                leg_group=paper_pos.leg_group,
             )
             for paper_pos in self._tracker.positions
             if paper_pos.is_open
@@ -460,6 +712,7 @@ class PortfolioExecutor:
             take_profit=levels.take_profit,
             entry_time=datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC),
             entry_fee_abs=entry_fee_abs,
+            position_id=position_id,
         )
         self._tracker.add_position(position)
 
@@ -503,7 +756,7 @@ class PortfolioExecutor:
             return stats
 
         for paper_pos in list(self._tracker.positions):
-            if not paper_pos.is_open:
+            if not paper_pos.is_open or paper_pos.leg_group is not None:
                 continue
             if paper_pos.symbol != symbol or paper_pos.timeframe != timeframe:
                 continue
@@ -587,7 +840,7 @@ class PortfolioExecutor:
         paper_pos = next(
             (
                 p for p in self._tracker.positions
-                if p.is_open and p.symbol == symbol and p.timeframe == timeframe
+                if p.is_open and p.leg_group is None and p.symbol == symbol and p.timeframe == timeframe
             ),
             None,
         )
@@ -767,6 +1020,8 @@ class PortfolioExecutor:
         reason: str,
         current_prices: dict[str, dict[str, float]] | None = None,
         closed_at_ms: int | None = None,
+        *,
+        market_prices: Mapping[tuple[str, str, str], float] | None = None,
     ) -> dict[str, Any]:
         """Emergency-close every open position.
 
@@ -783,6 +1038,18 @@ class PortfolioExecutor:
         if hasattr(self, "_pending_post_only_exits"):
             self._pending_post_only_exits.clear()
         stats: dict[str, Any] = {"closed": 0, "closed_pnl": 0.0}
+
+        groups: dict[str, dict[str, float]] = {}
+        for leg in self._tracker.positions:
+            if leg.is_open and leg.leg_group is not None:
+                if market_prices is None or leg.price_key not in market_prices or closed_at_ms is None:
+                    raise ValueError(f"missing price or timestamp for pair {leg.leg_group}")
+                groups.setdefault(leg.leg_group, {})[leg.market] = market_prices[leg.price_key]
+        for group, prices in groups.items():
+            assert closed_at_ms is not None
+            result = self.close_pair(group, prices, closed_at_ms=closed_at_ms, reason=reason)
+            stats["closed"] += result["closed"]
+            stats["closed_pnl"] += result["closed_pnl"]
 
         for paper_pos in list(self._tracker.positions):
             if not paper_pos.is_open:
@@ -830,98 +1097,59 @@ class PortfolioExecutor:
         self,
         funding_source: HistoricalFundingSource,
         bar_timestamp_ms: int,
+        price_at: PriceAt,
     ) -> dict[str, Any]:
-        """Accrue funding for all open positions at a bar timestamp.
+        """Credit open positions with every funding settlement up to the bar.
 
-        Called on each bar close in backtest to apply funding payments
-        for positions held across funding timestamps.
+        The rule is ``simulation.funding_accrual.credit_funding``: each settlement
+        once per position, notional ``quantity × price at the settlement``.
+        Every credit is journaled in ``funding_payments`` as the payment the
+        position made — positive paid, negative received, the table's sign since
+        v6 — so the journal sums to minus the funding inside equity. The table
+        allows one row per position and settlement (schema v11), so a repeated
+        credit fails loudly.
 
         Args:
             funding_source: HistoricalFundingSource with loaded funding events
             bar_timestamp_ms: Current bar close timestamp (ms epoch)
+            price_at: Price of (symbol, timeframe) at a settlement time, used
+                when an event has no mark price.
 
         Returns:
-            Dict with funding stats per symbol and total.
+            Dict with funding stats per symbol and total; amounts as received.
         """
+        # Checked before any credit: a position credited in memory but missing
+        # from the journal would make the two disagree without a trace.
+        for position in self._tracker.positions:
+            if position.is_open and position.market == "linear" and position.position_id is None:
+                raise ValueError(
+                    f"open position {position.symbol} {position.timeframe} has no row in positions"
+                )
+        credits = credit_funding(
+            (p for p in self._tracker.positions if p.leg_group is None),
+            funding_source, bar_timestamp_ms, self._costs, price_at,
+        )
+        credits += credit_funding(
+            (p for p in self._tracker.positions if p.leg_group is not None),
+            funding_source, bar_timestamp_ms, PAIR_FUNDING_COSTS, price_at,
+        )
         stats: dict[str, Any] = {
-            "accrued_count": 0,
-            "total_funding": 0.0,
+            "accrued_count": len(credits),
+            "total_funding": sum(credit.amount for credit in credits),
             "by_symbol": {},
         }
-
-        for paper_pos in list(self._tracker.positions):
-            if not paper_pos.is_open:
-                continue
-
-            symbol = paper_pos.symbol
-            events = funding_source.events_up_to(bar_timestamp_ms, symbol)
-            if not events:
-                continue
-
-            # Filter to events that occurred since the last bar (or position open)
-            # For simplicity, we check all events up to bar_timestamp_ms and
-            # the tracker will handle deduplication via position state
-            # In practice, we'd track last_funding_time per position
-            position_opened_ms = int(paper_pos.entry_time.timestamp() * 1000)
-            relevant_events = [
-                e for e in events
-                if e.funding_time_ms > position_opened_ms and e.funding_time_ms <= bar_timestamp_ms
-            ]
-            if not relevant_events:
-                continue
-
-            # Calculate funding using the composite cost model
-            funding_result = self._costs.accrue_funding(
-                side=paper_pos.side,
-                weight=paper_pos.size / self._tracker.current_equity * paper_pos.entry_price,
-                entry_price=paper_pos.entry_price,
-                funding_events=relevant_events,
+        for credit in credits:
+            position = credit.position
+            stats["by_symbol"][position.symbol] = (
+                stats["by_symbol"].get(position.symbol, 0.0) + credit.amount
             )
-
-            if funding_result.net_amount != 0:
-                # Apply funding to tracker (negative net_amount = cost to P&L)
-                paper_pos.apply_funding(funding_result.net_amount)
-                stats["total_funding"] += funding_result.net_amount
-                stats["accrued_count"] += 1
-                stats["by_symbol"][symbol] = stats["by_symbol"].get(symbol, 0.0) + funding_result.net_amount
-
-                # Persist funding payment to DB for audit trail
-                self._persist_funding_payment(paper_pos, relevant_events, funding_result)
-
+            self._repos.db.conn.execute(
+                "INSERT INTO funding_payments (position_id, funding_time_ms, amount) VALUES (?, ?, ?)",
+                (position.position_id, credit.event.funding_time_ms, -credit.amount),
+            )
+        if credits:
+            self._repos.db.conn.commit()
         return stats
-
-    def _persist_funding_payment(
-        self,
-        paper_pos: PaperPosition,
-        events: list[FundingEvent],
-        funding_result,
-    ) -> None:
-        """Persist funding payments to funding_payments table for audit."""
-        # Find the corresponding DB position
-        for db_pos in self._repos.positions.list_open():
-            if (
-                db_pos.symbol == paper_pos.symbol
-                and db_pos.timeframe == paper_pos.timeframe
-                and db_pos.side == paper_pos.side
-            ):
-                for event in events:
-                    # Calculate individual event amount
-                    mark = event.mark_price if event.mark_price is not None else paper_pos.entry_price
-                    notional = abs(paper_pos.size) * mark
-                    if paper_pos.side.value == "LONG":
-                        amount = notional * event.funding_rate
-                    else:
-                        amount = -notional * event.funding_rate
-
-                    # Only persist non-zero amounts
-                    if abs(amount) > 1e-10:
-                        self._repos.db.conn.execute(
-                            """INSERT INTO funding_payments (position_id, funding_time_ms, amount)
-                               VALUES (?, ?, ?)""",
-                            (db_pos.id, event.funding_time_ms, amount),
-                        )
-                self._repos.db.conn.commit()
-                break
 
 
 __all__ = ["PortfolioExecutionResult", "PortfolioExecutor"]

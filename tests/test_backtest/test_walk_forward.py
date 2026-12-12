@@ -24,6 +24,7 @@ from crypto_bot.simulation.walk_forward import (
 )
 from crypto_bot.strategy.portfolio_strategies import MOMENTUM_V0_STRATEGY_NAME
 
+from ._shared import synthetic_instrument_cache
 from .test_baseline_comparison import (
     BASE_TS,
     N_BARS,
@@ -92,7 +93,7 @@ class TestPinnedWindow:
         ]
         assert pin_candles(_code_candles()) == _code_candles()
 
-    def test_run_walk_forward_splits_only_the_pinned_window(self) -> None:
+    def test_run_walk_forward_splits_only_the_pinned_window(self, tmp_path) -> None:
         """Bars outside the window stay in the source (warmup) but not in the split."""
         start = BASE_TS + 24 * PERIOD_MS
         end = BASE_TS + (N_BARS - 24) * PERIOD_MS
@@ -104,6 +105,7 @@ class TestPinnedWindow:
             split_ratio=0.7,
             start_ms=start,
             end_ms=end,
+            db_dir=str(tmp_path),
         )
         expected = calendar_split(pin_candles(_code_candles(), start, end), PERIOD_MS, 0.7)
         assert (
@@ -114,13 +116,14 @@ class TestPinnedWindow:
 
 
 class TestWalkForwardCandidate:
-    def test_candidate_layer_runs_and_reports(self) -> None:
+    def test_candidate_layer_runs_and_reports(self, tmp_path) -> None:
         result = run_walk_forward(
             _csm_config(),
             symbols=SYMBOLS,
             timeframe="1h",
             source=_source(),
             split_ratio=0.7,
+            db_dir=str(tmp_path),
         )
         assert result.strategy_mode == StrategyType.CANDIDATE
         assert result.strategy_name == PER_TF_STRATEGY_NAME
@@ -128,13 +131,14 @@ class TestWalkForwardCandidate:
         assert result.train.total_trades > 0
         assert result.test.total_trades > 0
 
-    def test_same_calendar_windows_across_modes(self) -> None:
+    def test_same_calendar_windows_across_modes(self, tmp_path) -> None:
         candidate = run_walk_forward(
             _csm_config(),
             symbols=SYMBOLS,
             timeframe="1h",
             source=_source(),
             split_ratio=0.7,
+            db_dir=str(tmp_path / "candidate"),
         )
         portfolio = run_walk_forward(
             _portfolio_config(),
@@ -143,13 +147,15 @@ class TestWalkForwardCandidate:
             source=_source(),
             split_ratio=0.7,
             strategy_mode=StrategyType.PORTFOLIO,
+            db_dir=str(tmp_path / "portfolio"),
+            instrument_cache=synthetic_instrument_cache(SYMBOLS),
         )
         for attr in ("train_start_ms", "train_end_ms", "test_start_ms", "test_end_ms", "train_n_bars", "test_n_bars"):
             assert getattr(candidate, attr) == getattr(portfolio, attr), attr
 
 
 class TestWalkForwardPortfolio:
-    def test_portfolio_csm_runs_on_both_windows(self) -> None:
+    def test_portfolio_csm_runs_on_both_windows(self, tmp_path) -> None:
         result = run_walk_forward(
             _portfolio_config(),
             symbols=SYMBOLS,
@@ -157,13 +163,15 @@ class TestWalkForwardPortfolio:
             source=_source(),
             split_ratio=0.7,
             strategy_mode=StrategyType.PORTFOLIO,
+            db_dir=str(tmp_path),
+            instrument_cache=synthetic_instrument_cache(SYMBOLS),
         )
         assert result.strategy_mode == StrategyType.PORTFOLIO
         assert result.strategy_name == MOMENTUM_V0_STRATEGY_NAME
         assert result.train.total_trades > 0
         assert result.test.total_trades > 0
 
-    def test_timeframe_mismatch_raises(self) -> None:
+    def test_timeframe_mismatch_raises(self, tmp_path) -> None:
         """Market-snapshot strategies must run on csm.timeframe, or lookbacks
         silently use the wrong bar units."""
         config = _portfolio_config()
@@ -180,6 +188,7 @@ class TestWalkForwardPortfolio:
                 source=_source(),
                 split_ratio=0.7,
                 strategy_mode=StrategyType.PORTFOLIO,
+                db_dir=str(tmp_path),
             )
 
 

@@ -166,7 +166,16 @@ class FilterParams(StrictConfigModel):
     min_absolute_volume: float = Field(default=0.0, ge=0.0)
 
 
+class PairMarginParams(StrictConfigModel):
+    """K1 collateral and maintenance fractions for one underlying."""
+
+    collateral_ratio: float = Field(gt=0, le=1)
+    maintenance_margin: float = Field(gt=0, lt=1)
+
+
 class RiskParams(StrictConfigModel):
+    pair_margin: dict[str, PairMarginParams] = Field(default_factory=dict)
+    group_stop_fraction: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     equity_currency: str = "USDT"
     risk_per_trade_pct: float = Field(default=1.0, gt=0.0, le=5.0)
     take_profit_risk_multiple: float | dict[str, float] = Field(default=2.0)
@@ -184,6 +193,8 @@ class RiskParams(StrictConfigModel):
 
     @model_validator(mode="after")
     def _drawdown_ladder(self) -> RiskParams:
+        if self.group_stop_fraction is not None and not self.pair_margin:
+            raise ValueError("group_stop_fraction requires pair_margin for the K1 account")
         if self.emergency_drawdown_pct <= self.max_daily_drawdown_pct:
             raise ValueError(
                 "emergency_drawdown_pct must be greater than max_daily_drawdown_pct"

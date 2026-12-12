@@ -1,9 +1,6 @@
 # src/crypto_bot/cli.py
 
 import asyncio
-import csv
-import io
-import json
 import sys
 from pathlib import Path
 
@@ -77,39 +74,6 @@ def run(ctx, config):
         sys.exit(1)
 
 
-def _fetch_current_prices(config_obj, repos, symbols: set[str]) -> dict[str, float]:
-    """Fetch current prices from exchange; fallback to DB candle close."""
-    prices: dict[str, float] = {}
-
-    async def _fetch():
-        try:
-            from crypto_bot.data.exchange import MarketDataClient
-            async with MarketDataClient(config_obj) as client:
-                tickers = await client.fetch_tickers(list(symbols))
-                for sym in symbols:
-                    t = tickers.get(sym, {})
-                    if t and t.get("last"):
-                        prices[sym] = float(t["last"])
-        except Exception:
-            pass
-
-    try:
-        import logging
-        logging.getLogger("crypto_bot.data.exchange").setLevel(logging.ERROR)
-        asyncio.run(_fetch())
-    except Exception:
-        pass
-
-    # fallback to DB for symbols still missing
-    for sym in symbols:
-        if sym not in prices:
-            close = repos.candles.latest_close(sym)
-            if close:
-                prices[sym] = close
-
-    return prices
-
-
 @cli.command()
 @click.option("--config", default=None, help="Path to settings YAML file")
 @click.option(
@@ -125,223 +89,55 @@ def _fetch_current_prices(config_obj, repos, symbols: set[str]) -> dict[str, flo
     "--out", "out_path", default=None, type=click.Path(),
     help="Write to file instead of stdout",
 )
+@click.option("--offline", is_flag=True, help="Use cached prices, without contacting the exchange")
 @click.pass_context
-def positions(ctx, config, output_format, status, out_path):
+def positions(ctx, config, output_format, status, out_path, offline):
     """View and export positions from the database."""
+    from crypto_bot.cli_reports import show_positions
+
     config_path = config or ctx.obj.get("config", "config/settings.yaml")
-    try:
-        config_obj = load_settings(yaml_path=Path(config_path))
-        db_path = config_obj.settings.storage.db_path
-    except ConfigError as e:
-        click.echo(f"Configuration error: {e}", err=True)
-        sys.exit(1)
-
-    db = Database(db_path)
-    repos = Repositories(db)
-
-    if status == "closed":
-        rows = repos.positions.list_closed(limit=1000)
-    elif status == "open":
-        rows = repos.positions.list_open()
-    else:
-        rows = repos.positions.list_open() + repos.positions.list_closed(limit=1000)
-
-    if not rows:
-        click.echo("No positions found.")
-        db.close()
-        return
-
-    # Fetch current prices for symbols with open positions
-    symbols = {p.symbol for p in rows if p.status.value == "open"}
-    current_prices = _fetch_current_prices(config_obj, repos, symbols) if symbols else {}
-
-    closed_rows = [p for p in rows if p.status.value == "closed"]
-    total_closed = len(closed_rows)
-    if total_closed:
-        wins = [p for p in closed_rows if p.pnl_pct is not None and p.pnl_pct > 0]
-        by_sl = [p for p in closed_rows if p.closed_by == "stop_loss"]
-        by_tp = [p for p in closed_rows if p.closed_by == "take_profit"]
-        win_rate = len(wins) / total_closed * 100
-        total_pnl = sum(p.pnl_pct or 0.0 for p in closed_rows)
-        sl_pnl = sum(p.pnl_pct or 0.0 for p in by_sl)
-        tp_pnl = sum(p.pnl_pct or 0.0 for p in by_tp)
-    else:
-        win_rate = total_pnl = sl_pnl = tp_pnl = 0.0
-
-    def unrealized_pnl(entry: float, price: float, side) -> float | None:
-        if price <= 0:
-            return None
-        if side.value == "LONG":
-            return (price - entry) / entry * 100.0
-        else:
-            return (entry - price) / entry * 100.0
-
-    if output_format == "json":
-        data = [
-            {
-                "id": p.id,
-                "symbol": p.symbol,
-                "timeframe": p.timeframe,
-                "side": p.side.value,
-                "size": p.size,
-                "entry_price": p.entry_price,
-                "current_price": current_prices.get(p.symbol),
-                "unrealized_pnl_pct": (
-                    unrealized_pnl(p.entry_price, current_prices[p.symbol], p.side)
-                    if p.symbol in current_prices and p.status.value == "open"
-                    else None
-                ),
-                "stop": p.stop,
-                "take": p.take,
-                "status": p.status.value,
-                "closed_by": p.closed_by,
-                "exit_price": p.exit_price,
-                "pnl_pct": p.pnl_pct,
-                "opened_at": p.opened_at.isoformat() if p.opened_at else None,
-                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
-            }
-            for p in rows
-        ]
-        summary_block = {
-            "summary": {
-                "total_closed": total_closed,
-                "win_rate_pct": round(win_rate, 1),
-                "total_pnl_pct": round(total_pnl, 2),
-                "closed_by_sl": len(by_sl),
-                "sl_pnl_pct": round(sl_pnl, 2),
-                "closed_by_tp": len(by_tp),
-                "tp_pnl_pct": round(tp_pnl, 2),
-            }
-        }
-        data.append(summary_block)
-        output = json.dumps(data, indent=2, ensure_ascii=False)
-    elif output_format == "csv":
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["id", "symbol", "timeframe", "side", "size", "entry", "current",
-                         "unr_pnl%", "stop", "take", "status", "closed_by", "exit", "pnl%",
-                         "opened_at", "closed_at"])
-        for p in rows:
-            cur = current_prices.get(p.symbol, "")
-            unr = (
-                round(unrealized_pnl(p.entry_price, current_prices[p.symbol], p.side), 2)
-                if p.symbol in current_prices and p.status.value == "open"
-                else ""
-            )
-            writer.writerow([
-                p.id, p.symbol, p.timeframe, p.side.value, round(p.size, 6),
-                round(p.entry_price, 8), cur, unr,
-                round(p.stop, 8), round(p.take, 8),
-                p.status.value, p.closed_by or "",
-                round(p.exit_price, 8) if p.exit_price else "",
-                round(p.pnl_pct, 2) if p.pnl_pct is not None else "",
-                p.opened_at.isoformat() if p.opened_at else "",
-                p.closed_at.isoformat() if p.closed_at else "",
-            ])
-        if total_closed:
-            writer.writerow([])
-            writer.writerow(["summary", "", "", "", "", "", "", "", "", "", "", "", "", "", ""])
-            writer.writerow(["total_closed", total_closed])
-            writer.writerow(["win_rate%", f"{win_rate:.1f}"])
-            writer.writerow(["total_pnl%", f"{total_pnl:+.2f}"])
-            writer.writerow(["closed_by_sl", len(by_sl), "pnl%", f"{sl_pnl:+.2f}"])
-            writer.writerow(["closed_by_tp", len(by_tp), "pnl%", f"{tp_pnl:+.2f}"])
-        output = buf.getvalue()
-    else:
-        header = (
-            f"{'ID':>4} {'Symbol':<10} {'TF':<5} {'Side':<6} {'Size':>10} "
-            f"{'Entry':>11} {'Cur':>11} {'Unr%':>7} "
-            f"{'Stop':>11} {'Take':>11} {'Status':<8} "
-            f"{'Exit':>11} {'P&L%':>7} {'Opened':<16}"
-        )
-        sep = "-" * len(header)
-        lines = [sep, header, sep]
-        for p in rows:
-            cur = current_prices.get(p.symbol, 0.0)
-            unr = unrealized_pnl(p.entry_price, cur, p.side) if cur and cur > 0 and p.status.value == "open" else None
-            cur_str = f"{cur:>11.6f}" if cur else ""
-            unr_str = f"{unr:>+6.2f}%" if unr is not None else ""
-            pnl_str = f"{p.pnl_pct:>+6.2f}%" if p.pnl_pct is not None else ""
-            exit_str = f"{p.exit_price:>11.6f}" if p.exit_price else ""
-            opened_str = p.opened_at.strftime("%m-%d %H:%M") if p.opened_at else ""
-            lines.append(
-                f"{p.id:>4} {p.symbol:<10} {p.timeframe:<5} {p.side.value:<6} "
-                f"{p.size:>10.4f} {p.entry_price:>11.6f} {cur_str:>11} {unr_str:>7} "
-                f"{p.stop:>11.6f} {p.take:>11.6f} {p.status.value:<8} "
-                f"{exit_str:>11} {pnl_str:>7} {opened_str:<16}"
-            )
-        lines.append(sep)
-        if total_closed:
-            lines.append("")
-            lines.append(f"  Closed: {total_closed}  Win rate: {win_rate:.1f}%  "
-                         f"Total P&L: {total_pnl:+.2f}%")
-            lines.append(f"  SL: {len(by_sl)} ({sl_pnl:+.2f}%)  "
-                         f"TP: {len(by_tp)} ({tp_pnl:+.2f}%)  "
-                         f"Other: {total_closed - len(by_sl) - len(by_tp)}")
-        output = "\n".join(lines)
-
-    if out_path:
-        Path(out_path).write_text(output, encoding="utf-8")
-        click.echo(f"Written to {out_path}")
-    else:
-        click.echo(output)
-
-    db.close()
+    show_positions(config_path, output_format, status, out_path, offline=offline)
 
 
 @cli.command()
 @click.argument("symbol", type=str)
 @click.argument("timeframe", type=str)
-@click.option("--start", default=None, help="Start datetime (ISO format, e.g. 2025-01-01)")
-@click.option("--end", default=None, help="End datetime (ISO format, e.g. 2025-02-01)")
+@click.option("--start", default=None, help="First bar close (ISO, default 7 days before end).")
+@click.option("--end", default=None, help="Last bar close (ISO, default now).")
 @click.option("--conflict", default="pessimistic", type=click.Choice(["pessimistic", "open_proximity"]))
+@click.option("--market", type=click.Choice(["spot", "linear", "unverified"]),
+              help="Candle series to use when multiple markets are stored.")
 @click.option("--config", default=None, help="Path to settings YAML file")
 @click.pass_context
-def backtest(ctx, symbol, timeframe, start, end, conflict, config):
-    """Запуск backtest для одной пары на одном таймфрейме."""
+def backtest(ctx, symbol, timeframe, start, end, conflict, market, config):
+    """Run an offline candidate simulation in paper mode using local candles.
+
+    Dates without an offset are UTC. The candle database is opened read-only
+    and each run gets a separate results database. The config file is preserved.
+    """
+    import sqlite3
+
+    from crypto_bot.cli_backtest import run_candidate_backtest
+    from crypto_bot.core.exceptions import StorageError
+    from crypto_bot.core.policy import ALLOWED_TIMEFRAMES
+    from crypto_bot.simulation.time_window import resolve_utc_window
+
+    if timeframe not in ALLOWED_TIMEFRAMES:
+        raise click.BadParameter(f"choose from {', '.join(ALLOWED_TIMEFRAMES)}", param_hint="TIMEFRAME")
+    symbol = symbol.strip().upper()
     config_path = config or ctx.obj.get("config", "config/settings.yaml")
-    from datetime import datetime as dt_mod
 
     try:
+        start_ms, end_ms = resolve_utc_window(start, end, default_days=7)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    try:
         config_obj = load_settings(yaml_path=Path(config_path))
-    except ConfigError as e:
-        click.echo(f"❌ Configuration error: {e}", err=True)
-        sys.exit(1)
-
-    # Resolve start/end timestamps
-    now = dt_mod.now()
-    if start:
-        start_dt = dt_mod.fromisoformat(start)
-        start_ms = int(start_dt.timestamp() * 1000)
-    else:
-        start_ms = int((now.timestamp() - 7 * 86400) * 1000)  # default: last 7 days
-
-    if end:
-        end_dt = dt_mod.fromisoformat(end)
-        end_ms = int(end_dt.timestamp() * 1000)
-    else:
-        end_ms = int(now.timestamp() * 1000)
-
-    from crypto_bot.simulation.backtester import Backtester
-
-    # Isolated DB per run — never touches the live paper-trading DB
-    safe_sym = symbol.upper().replace("/", "_")
-    run_id = f"{safe_sym}_{timeframe}_{start_ms}_{end_ms}"
-    bt_db_path = Path("data/backtest") / f"{run_id}.db"
-    bt_db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    bt = Backtester(
-        config_obj,
-        symbols=[symbol.upper()],
-        timeframes=[timeframe],
-        start_ms=start_ms,
-        end_ms=end_ms,
-        conflict_resolution=conflict,
-        db=Database(bt_db_path),
-    )
-
-    click.echo(f"Running backtest: {symbol} {timeframe} [{start_ms} .. {end_ms}]")
-    summary = bt.run()
+        summary = run_candidate_backtest(
+            config_obj, symbol, timeframe, start_ms, end_ms, conflict, market,
+        )
+    except (ConfigError, StorageError, OSError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     click.echo(f"\n{'='*60}")
     click.echo(f"  BACKTEST RESULTS — {symbol} {timeframe}")
@@ -368,13 +164,15 @@ def backtest(ctx, symbol, timeframe, start, end, conflict, config):
 def seed_history(ctx, symbol, timeframe, start, end, network, config):
     """Загрузка исторических OHLCV данных с биржи в локальную БД."""
     config_path = config or ctx.obj.get("config", "config/settings.yaml")
-    import asyncio as _asyncio
-
+    from crypto_bot.core.exceptions import CryptoBotError
     from crypto_bot.simulation.seed_history import _run as seed_run
-    _asyncio.run(seed_run(
-        symbol=symbol.upper(), timeframe=timeframe,
-        start=start, end=end, network=network, config_path=config_path,
-    ))
+    try:
+        asyncio.run(seed_run(
+            symbol=symbol.upper(), timeframe=timeframe,
+            start=start, end=end, network=network, config_path=config_path,
+        ))
+    except (CryptoBotError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command()
@@ -382,39 +180,10 @@ def seed_history(ctx, symbol, timeframe, start, end, network, config):
 @click.pass_context
 def summary(ctx, config):
     """Сводка по P&L paper-торговли."""
+    from crypto_bot.cli_reports import show_summary
+
     config_path = config or ctx.obj.get("config", "config/settings.yaml")
-    try:
-        config_obj = load_settings(yaml_path=Path(config_path))
-        db_path = config_obj.settings.storage.db_path
-    except ConfigError as e:
-        click.echo(f"❌ Configuration error: {e}", err=True)
-        sys.exit(1)
-
-    db = Database(db_path)
-    repos = Repositories(db)
-
-    closed = repos.positions.list_closed(limit=10000)
-    total = len(closed)
-    if total == 0:
-        click.echo("No closed positions found.")
-        db.close()
-        return
-
-    wins = [p for p in closed if p.pnl_pct is not None and p.pnl_pct > 0]
-    losses = [p for p in closed if p.pnl_pct is not None and p.pnl_pct <= 0]
-    by_sl = [p for p in closed if p.closed_by == "stop_loss"]
-    by_tp = [p for p in closed if p.closed_by == "take_profit"]
-
-    click.echo(f"\n{'='*60}")
-    click.echo(f"  P&L SUMMARY — {total} closed positions")
-    click.echo(f"{'='*60}")
-    click.echo(f"  Win rate:       {len(wins)/total*100:>6.1f}%  ({len(wins)}W / {len(losses)}L)")
-    click.echo(f"  Closed by SL:   {len(by_sl):>3}  P&L={sum(p.pnl_pct or 0 for p in by_sl):>+.2f}%")
-    click.echo(f"  Closed by TP:   {len(by_tp):>3}  P&L={sum(p.pnl_pct or 0 for p in by_tp):>+.2f}%")
-    click.echo(f"  Other:          {total - len(by_sl) - len(by_tp):>3}")
-    click.echo(f"{'='*60}\n")
-
-    db.close()
+    show_summary(config_path)
 
 
 @cli.command()

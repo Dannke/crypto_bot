@@ -14,6 +14,7 @@ import pytest
 from crypto_bot.config.env import EnvConfig
 from crypto_bot.config.schemas import Settings
 from crypto_bot.core import policy
+from crypto_bot.data.instruments import InstrumentCache
 
 
 # --------------------------------------------------------------------------- #
@@ -79,3 +80,14 @@ def settings_factory():
 @pytest.fixture
 def env_factory():
     return make_env
+
+
+@pytest.fixture(autouse=True)
+def forbid_live_instrument_cache(monkeypatch):
+    """Keep local TTL caches and the Bybit API out of the regression tests."""
+
+    async def ensure_loaded(cache: InstrumentCache) -> None:
+        if not cache._loaded:
+            pytest.fail("Pass a loaded instrument snapshot or synthetic specs to the backtest")
+
+    monkeypatch.setattr(InstrumentCache, "ensure_loaded", ensure_loaded)

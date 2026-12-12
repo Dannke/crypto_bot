@@ -1,0 +1,62 @@
+{
+  "accounting_commit": "558361c68b35505d93409f2272d8b1d534019820",
+  "python": "3.11.9",
+  "numpy": "2.3.5",
+  "pandas": "2.2.3",
+  "tables": {
+    "validation.decisions": {
+      "rows": 647,
+      "sha256": "5e4a7c0456f4367de3927cd6c1bde31dc5fa129a0a24a5c4fb91fd0f36eb4745"
+    },
+    "validation.equity": {
+      "rows": 4753,
+      "sha256": "0fe7bd4732fcfd524b80fabbb382eb3961f0c86093d31b6b1cd6dbe29b2a16ea"
+    },
+    "validation.positions": {
+      "rows": 163,
+      "sha256": "bc5116eb7ad1f98d217fac198799ca345044fd3e1624230fb6e1a31b11202089"
+    },
+    "validation.trades": {
+      "rows": 163,
+      "sha256": "388e74c989fc8e872fbbb092d987a676c5f907211e778e1b62901f28aadc52ce"
+    },
+    "validation.funding_payments": {
+      "rows": 0,
+      "sha256": "4d05668067872433641ec0bae039c4ad5aa88c8636c43a4dc98ea9a4a31b2778"
+    },
+    "test.decisions": {
+      "rows": 930,
+      "sha256": "6b87ae9c17f345a32fc42ab7e0d099881a8f2803919f0285233c707754bf8628"
+    },
+    "test.equity": {
+      "rows": 7129,
+      "sha256": "9e258a3482d77942a05cd01c4fe3ad78dae6c58b5b46a07ca9fc5e9060b3750f"
+    },
+    "test.positions": {
+      "rows": 233,
+      "sha256": "33ab22bac3f5b56be4f9af1268396ae6ca6df3404bc4d890c6dc70d7961dd99d"
+    },
+    "test.trades": {
+      "rows": 233,
+      "sha256": "8062109b80fe7453f012686ea17aa8b6c5a37f5b03ad30d7fb6643cba3c22a4e"
+    },
+    "test.funding_payments": {
+      "rows": 0,
+      "sha256": "4d05668067872433641ec0bae039c4ad5aa88c8636c43a4dc98ea9a4a31b2778"
+    }
+  },
+  "decision_output": [
+    "метка: production",
+    "validation БД: data/backtests/mr_cycle2_production/validation.db; тиков 4753 (2025-05-10 00:00 .. 2025-11-24 00:00)",
+    "test БД: data/backtests/mr_cycle2_production/test.db; тиков 7129 (2025-11-24 00:00 .. 2026-09-17 00:00)",
+    "test-сегмент: 2025-11-24 00:00 .. 2026-09-17 00:00",
+    "  под-окно 1: 2025-11-24 00:00 .. 2026-03-03 00:00  Sharpe = -0.0962",
+    "  под-окно 2: 2026-03-03 00:00 .. 2026-06-10 00:00  Sharpe = -0.4225",
+    "  под-окно 3: 2026-06-10 00:00 .. 2026-09-17 00:00  Sharpe = 0.0000",
+    "1. Sharpe(test) > 0                                   -0.1854  FAIL",
+    "2. Sharpe(validation) > 0                             -0.2337  FAIL",
+    "3. n_trades(test) >= 200                                  233  PASS",
+    "4. Sharpe > 0 в >= 2 из 3 под-окон                     0 из 3  FAIL",
+    "ВЕРДИКТ (production): REJECT"
+  ]
+}

@@ -16,7 +16,7 @@ import math
 import sqlite3
 
 import pytest
-from test_backtest._shared import golden_config
+from test_backtest._shared import golden_config, synthetic_instrument_cache
 
 from crypto_bot.config.env import Config
 from crypto_bot.config.schemas import RegimeConfig
@@ -96,6 +96,7 @@ def _run(tmp_path, config: Config, name: str) -> sqlite3.Connection:
         db=db,
         strategy_mode=StrategyType.PORTFOLIO,
         regime_config=TEST_REGIME,
+        instrument_cache=synthetic_instrument_cache(universe),
     ).run()
     conn = sqlite3.connect(db.db_path)
     conn.row_factory = sqlite3.Row

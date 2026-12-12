@@ -149,11 +149,13 @@ class Position:
     stop: float = 0.0
     take: float = 0.0
     opened_at: datetime | None = None
-    closed_by: str | None = None  # stop_loss | take_profit | manual | signal
+    closed_by: str | None = None
     status: TradeStatus = TradeStatus.OPEN
     closed_at: datetime | None = None
     exit_price: float | None = None
     pnl_pct: float | None = None
+    market: str = "linear"
+    leg_group: str | None = None
 
 
 @dataclass(slots=True)

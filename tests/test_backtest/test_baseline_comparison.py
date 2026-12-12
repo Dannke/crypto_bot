@@ -17,6 +17,7 @@ from crypto_bot.pipeline.factory import (
     PER_TF_STRATEGY_NAME,
     build_strategy_registry,
 )
+from crypto_bot.simulation import backtester
 from crypto_bot.simulation.baselines import (
     BASELINE_NAMES,
     INITIAL_EQUITY,
@@ -28,7 +29,7 @@ from crypto_bot.simulation.baselines import (
 )
 from crypto_bot.simulation.historical_source import HistoricalCandleSource
 
-from ._shared import golden_config
+from ._shared import golden_config, synthetic_instrument_cache
 
 # Полный бэктест-прогон: минуты, не секунды. Исключается только из быстрого
 # цикла разработки (-m "not slow"), но НЕ из регрессионного прогона.
@@ -120,18 +121,25 @@ def _run(tmp_path_factory, universe: dict[str, list[Candle]], *, seed: int = 42)
     source = HistoricalCandleSource()
     for sym, candles in universe.items():
         source.load_all(sym, "1h", candles)
-    report = run_baseline_comparison(
-        _csm_config(),
-        symbols=symbols,
-        timeframes=["1h"],
-        start_ms=BASE_TS,
-        end_ms=BASE_TS + N_BARS * PERIOD_MS,
-        source=source,
-        seed=seed,
-        max_positions=5,
-        out_dir=out_dir,
-    )
-    return report
+    cache = synthetic_instrument_cache(symbols)
+
+    async def load_instrument_specs(_config):
+        return cache
+
+    # The harness creates its own backtesters and loads specs at this boundary.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(backtester, "build_instrument_cache", load_instrument_specs)
+        return run_baseline_comparison(
+            _csm_config(),
+            symbols=symbols,
+            timeframes=["1h"],
+            start_ms=BASE_TS,
+            end_ms=BASE_TS + N_BARS * PERIOD_MS,
+            source=source,
+            seed=seed,
+            max_positions=5,
+            out_dir=out_dir,
+        )
 
 
 class TestSharedConditions:

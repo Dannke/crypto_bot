@@ -17,10 +17,12 @@ re-parse YAML on its own.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from ..core.enums import Mode
 from ..core.exceptions import ConfigError
@@ -79,14 +81,20 @@ def _apply_env_overrides(settings: Settings, env: EnvConfig) -> Settings:
 
     if env.db_path:
         if data["storage"].get("db_path") != env.db_path:
-            print(f"[config] .env overrides db_path: {data['storage'].get('db_path')!r} -> {env.db_path!r}")
+            print(
+                f"[config] .env overrides db_path: {data['storage'].get('db_path')!r} -> {env.db_path!r}",
+                file=sys.stderr,
+            )
         data["storage"]["db_path"] = env.db_path
 
     if env.log_level:
         data["logging"]["level"] = env.log_level
     if env.log_file:
         if data["logging"].get("file") != env.log_file:
-            print(f"[config] .env overrides log_file: {data['logging'].get('file')!r} -> {env.log_file!r}")
+            print(
+                f"[config] .env overrides log_file: {data['logging'].get('file')!r} -> {env.log_file!r}",
+                file=sys.stderr,
+            )
         data["logging"]["file"] = env.log_file
     if env.log_json is not None:
         data["logging"]["json_logs"] = env.log_json
@@ -111,14 +119,19 @@ def load_settings(
     env_path: str | Path = _DEFAULT_ENV,
 ) -> Config:
     """Load .env + YAML, merge, validate policy, and return a ``Config``."""
-    env = load_env(env_path)
-
-    raw = _load_yaml(Path(yaml_path))
-    universe = _load_universe_yaml(Path(universe_path))
-
-    settings = Settings.from_dict(raw)
-    settings = _merge_universe(settings, universe)
-    settings = _apply_env_overrides(settings, env)
+    try:
+        env = load_env(env_path)
+        raw = _load_yaml(Path(yaml_path))
+        universe = _load_universe_yaml(Path(universe_path))
+        settings = Settings.from_dict(raw)
+        settings = _merge_universe(settings, universe)
+        settings = _apply_env_overrides(settings, env)
+    except ValidationError as exc:
+        issues = []
+        for error in exc.errors(include_url=False, include_context=False, include_input=False):
+            field = ".".join(map(str, error["loc"])) or "settings"
+            issues.append(f"{field} ({error['type']})")
+        raise ConfigError("Invalid configuration: " + ", ".join(issues)) from None
 
     config = Config(settings=settings, env=env)
     validate_all(config)

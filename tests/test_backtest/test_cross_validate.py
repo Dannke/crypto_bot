@@ -14,9 +14,8 @@
    привязаны к timeframes[0] — при нескольких TF в одном прогоне бары
    быстрых TF пересчитывались бы реже, чем в live, и сравнение потеряло
    бы смысл для них.
-3. db=Database(...) передаётся ЯВНО и ВСЕГДА. Backtester без этого
-   параметра молча падает на settings.storage.db_path — то есть на живую
-   БД бота. Пропуск этого параметра — не опция, а порча живого журнала.
+3. db=Database(...) передаётся явно и указывает на временный файл прогона.
+   Живая БД открывается только на чтение.
 4. source=HistoricalCandleSource() передаётся ЯВНО и загружается свечами
    из той же БД (LIVE_DB_PATH), откуда читаются живые решения.
    Загружаются свечи для тестируемого символа, а также для BTC и ETH
@@ -28,20 +27,20 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from crypto_bot.config.settings import load_settings
 from crypto_bot.core.policy import timeframe_to_seconds
-from crypto_bot.core.types import Candle
 from crypto_bot.features.context import SymbolMarketContext
 from crypto_bot.simulation.backtester import Backtester
 from crypto_bot.simulation.decision_aggregate import aggregate_raw_rows
 from crypto_bot.simulation.decision_diff import compare_decisions
 from crypto_bot.simulation.historical_source import HistoricalCandleSource
 from crypto_bot.simulation.market_constants import MARKET_QUOTE_VOLUME
-from crypto_bot.storage.db import Database
+from crypto_bot.storage.db import CandleRepository, Database
 
 # --- Заполнить перед запуском ------------------------------------------------
 LIVE_DB_PATH = Path("data/crypto_bot.db")
@@ -57,7 +56,7 @@ DECISIONS_COLUMNS = ("ts_ms", "symbol", "timeframe", "accepted", "reject_reason"
 def _read_decisions(
     db_path: Path, symbol: str, timeframe: str, start_ms: int, end_ms: int,
 ) -> list[dict]:
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -74,26 +73,6 @@ def _read_decisions(
     return [dict(r) for r in rows]
 
 
-def _load_all_candles(db_path: Path, symbol: str, timeframe: str) -> list[Candle]:
-    """Load ALL candles for (symbol, timeframe) from a DB file (no cap)."""
-    con = sqlite3.connect(str(db_path))
-    con.row_factory = sqlite3.Row
-    try:
-        rows = con.execute(
-            "SELECT ts_ms, open, high, low, close, volume FROM candles "
-            "WHERE symbol=? AND timeframe=? ORDER BY ts_ms ASC",
-            (symbol, timeframe),
-        ).fetchall()
-    finally:
-        con.close()
-    return [
-        Candle(timestamp=int(r["ts_ms"]), open=float(r["open"]),
-               high=float(r["high"]), low=float(r["low"]),
-               close=float(r["close"]), volume=float(r["volume"]))
-        for r in rows
-    ]
-
-
 def _load_source_for_backtest(
     live_db_path: Path,
     symbol: str,
@@ -104,17 +83,19 @@ def _load_source_for_backtest(
 
     Returns None if the primary *symbol* has no candles at all.
     """
-    primary = _load_all_candles(live_db_path, symbol, timeframe)
-    if not primary:
-        return None
-
     source = HistoricalCandleSource()
-    source.load_all(symbol, timeframe, primary)
+    with closing(Database(live_db_path, read_only=True)) as db:
+        candles = CandleRepository(db)
+        primary = candles.fetch_since(symbol, timeframe, since_ms=0)
+        if not primary:
+            return None
+        source.load_all(symbol, timeframe, primary)
 
-    for extra in extra_symbols:
-        extra_candles = _load_all_candles(live_db_path, extra, timeframe)
-        if extra_candles:
-            source.load_all(extra, timeframe, extra_candles)
+        for extra in extra_symbols:
+            if extra != symbol:
+                extra_candles = candles.fetch_since(extra, timeframe, since_ms=0)
+                if extra_candles:
+                    source.load_all(extra, timeframe, extra_candles)
 
     return source
 
@@ -150,11 +131,18 @@ CROSS_VALIDATE_PAIRS = [
 ]
 
 
+@pytest.fixture(scope="module")
+def live_db_path() -> Path:
+    if not LIVE_DB_PATH.is_file():
+        pytest.skip(f"нет локального журнала {LIVE_DB_PATH}")
+    return LIVE_DB_PATH
+
+
 @pytest.mark.cross_validate_live
 @pytest.mark.parametrize("symbol,timeframe", CROSS_VALIDATE_PAIRS)
-def test_cross_validate(tmp_path, symbol, timeframe):
+def test_cross_validate(tmp_path, symbol, timeframe, live_db_path: Path):
     raw_live = _read_decisions(
-        LIVE_DB_PATH, symbol, timeframe, FIX_CUTOFF_MS, end_ms=2**63 - 1,
+        live_db_path, symbol, timeframe, FIX_CUTOFF_MS, end_ms=2**63 - 1,
     )
     if not raw_live:
         pytest.skip(
@@ -169,10 +157,10 @@ def test_cross_validate(tmp_path, symbol, timeframe):
 
     # Load candles: primary symbol + BTC + ETH (needed for correlation features)
     source = _load_source_for_backtest(
-        LIVE_DB_PATH, symbol, timeframe, "BTC/USDT", "ETH/USDT",
+        live_db_path, symbol, timeframe, "BTC/USDT", "ETH/USDT",
     )
     if source is None:
-        pytest.skip(f"нет свечей для {symbol} {timeframe} в {LIVE_DB_PATH}")
+        pytest.skip(f"нет свечей для {symbol} {timeframe} в {live_db_path}")
 
     config = load_settings(CONFIG_PATH)
     bt_db_path = tmp_path / f"cv_{symbol.replace('/', '_')}_{timeframe}.db"

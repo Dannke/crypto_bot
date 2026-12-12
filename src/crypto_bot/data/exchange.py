@@ -15,6 +15,7 @@ dependency surface small and behaviour deterministic in tests.
 from __future__ import annotations
 
 import asyncio
+from math import isfinite
 from typing import Any, Self, cast
 
 import ccxt.async_support as ccxt_async
@@ -244,6 +245,39 @@ class MarketDataClient(_BaseClient):
                 type(exc).__name__, exc,
             )
             return {}
+
+    async def fetch_last_prices(self, symbols: set[str], market: str) -> dict[str, float]:
+        """Fetch public prices for one market without using the spot-only registry."""
+        try:
+            if self._ex.id == "bybit":
+                response = await asyncio.wait_for(
+                    self._ex.public_get_v5_market_tickers({"category": market}), timeout=15,
+                )
+                result = response["result"]
+                if result["category"] != market:
+                    return {}
+                raw_prices = {row["symbol"]: row.get("lastPrice") for row in result["list"]}
+                by_symbol = {symbol: raw_prices.get(symbol.replace("/", "")) for symbol in symbols}
+            elif market == "spot":
+                tickers = await self.fetch_tickers(sorted(symbols))
+                by_symbol = {symbol: tickers.get(symbol, {}).get("last") for symbol in symbols}
+            else:
+                return {}
+        except Exception as exc:
+            _log.warning("could not load %s ticker prices: %s", market, exc)
+            return {}
+
+        prices = {}
+        for symbol, raw in by_symbol.items():
+            if raw is None:
+                continue
+            try:
+                price = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if isfinite(price) and price > 0:
+                prices[symbol] = price
+        return prices
 
     async def available_symbols(self) -> set[str]:
         """All symbols the exchange currently lists (mainnet vs testnet differ).
