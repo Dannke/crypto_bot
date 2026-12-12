@@ -115,16 +115,19 @@ class PnLTracker:
     def add_positions(self, positions: list[PaperPosition]) -> None:
         """Apply a batch after its position and trade rows have been committed."""
         self.positions.extend(positions)
-        self._update_equity()
+        if any(p.leg_group is not None for p in positions):
+            self.current_equity = self.initial_equity + self.realized_pnl()
+        else:
+            self._update_equity()
 
     def replace_positions(
-        self, before: list[PaperPosition], after: list[PaperPosition], timestamp: datetime,
+        self, before: list[PaperPosition], after: list[PaperPosition],
     ) -> None:
         """Apply settled snapshots for a group without marking a half-closed book."""
         replacements = {id(old): new for old, new in zip(before, after, strict=True)}
         self.positions[:] = [replacements.get(id(p), p) for p in self.positions]
-        self._update_equity()
-        self.equity_history.append((timestamp, self.current_equity))
+        # Между закрытиями групп остаток счёта ещё не переоценён по рынку.
+        self.current_equity = self.initial_equity + self.realized_pnl()
 
     def close_position(self, position: PaperPosition, exit_price: float, *,
                        closed_by: str | None = None, exit_fee_abs: float = 0.0) -> None:

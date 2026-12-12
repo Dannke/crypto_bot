@@ -238,8 +238,9 @@ async def load(output: Path) -> None:
     with TemporaryDirectory(dir=output.parent, prefix=".funding-basis-") as temp_dir:
         staged = Path(temp_dir) / output.name
         with closing(Database(staged)) as db:
-            if db.schema_version() != "12":
-                raise StorageError(f"expected schema v12, got {db.schema_version()}")
+            schema = db.schema_version()
+            if int(schema) < 12:
+                raise StorageError(f"expected market-aware schema v12 or newer, got {schema}")
             candles, funding = CandleRepository(db), FundingRepository(db)
             connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
             timeout = aiohttp.ClientTimeout(total=15)
@@ -283,7 +284,7 @@ async def load(output: Path) -> None:
         else:
             os.link(staged, output)
     print(f"Margin snapshot: {len(margins)} symbols at {utc_label(snapshot_ms)}")
-    print(f"G1 passed: {output} (schema v12)")
+    print(f"G1 passed: {output} (schema v{schema})")
 
 
 def main() -> int:

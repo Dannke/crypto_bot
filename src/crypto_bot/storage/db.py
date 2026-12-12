@@ -109,6 +109,7 @@ class Database:
         self._migrate_v11()
         # v12: market as an attribute of positions, trades and candles; leg groups
         self._migrate_v12()
+        self._migrate_v13()
 
     def _migrate_v2(self) -> None:
         if self._schema_version_at_open >= 2:
@@ -473,6 +474,76 @@ class Database:
             if self._conn.in_transaction:
                 self._conn.rollback()
             raise StorageError(f"migration v12 (market, leg_group) failed: {exc}") from exc
+
+    def _migrate_v13(self) -> None:
+        if self._schema_version_at_open >= 13:
+            return
+
+        # Ссылки из trades и funding_payments продолжают указывать на те же id.
+        # На время замены таблицы проверку FK нужно отключить вне транзакции.
+        self._conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if self._read_schema_version() >= 13:
+                    return
+
+                schema_objects = self._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name='positions' "
+                    "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+                ).fetchall()
+                sequence = self._conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='positions'"
+                ).fetchone()
+                self._conn.execute("""
+                    CREATE TABLE positions_new (
+                        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol        TEXT    NOT NULL,
+                        timeframe     TEXT    NOT NULL,
+                        side          TEXT    NOT NULL CHECK (side IN ('LONG','SHORT')),
+                        size          REAL    NOT NULL,
+                        entry_price   REAL    NOT NULL,
+                        stop          REAL    NOT NULL,
+                        take          REAL    NOT NULL,
+                        status        TEXT    NOT NULL DEFAULT 'open'
+                            CHECK (status IN ('proposed','open','closed','rejected','cancelled')),
+                        closed_by     TEXT CHECK (closed_by IS NULL OR closed_by IN (
+                            'stop_loss','take_profit','manual','signal','emergency_drawdown',
+                            'rebalance','timeout_fallback','reversion','time_stop','group_stop','liquidation'
+                        )),
+                        opened_at_ms  INTEGER NOT NULL,
+                        closed_at_ms  INTEGER,
+                        exit_price    REAL,
+                        pnl_pct       REAL,
+                        mode          TEXT    NOT NULL CHECK (mode IN ('signal_only','paper','live')),
+                        created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                        updated_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                        market        TEXT    NOT NULL DEFAULT 'linear' CHECK (market IN ('linear','spot')),
+                        leg_group     TEXT
+                    )
+                """)
+                columns = (
+                    "id, symbol, timeframe, side, size, entry_price, stop, take, status, closed_by, "
+                    "opened_at_ms, closed_at_ms, exit_price, pnl_pct, mode, created_at, updated_at, "
+                    "market, leg_group"
+                )
+                self._conn.execute(f"INSERT INTO positions_new ({columns}) SELECT {columns} FROM positions")
+                self._conn.execute("DROP TABLE positions")
+                self._conn.execute("ALTER TABLE positions_new RENAME TO positions")
+                if sequence is not None:
+                    # Удалённые сделки тоже учитываются в границе AUTOINCREMENT.
+                    self._conn.execute("DELETE FROM sqlite_sequence WHERE name='positions'")
+                    self._conn.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('positions', ?)",
+                        (sequence["seq"],),
+                    )
+                for schema_object in schema_objects:
+                    self._conn.execute(schema_object["sql"])
+                self._conn.execute("UPDATE schema_meta SET value='13' WHERE key='schema_version'")
+        except sqlite3.Error as exc:
+            raise StorageError(f"migration v13 (positions.closed_by CHECK) failed: {exc}") from exc
+        finally:
+            self._conn.execute("PRAGMA foreign_keys = ON")
 
     @property
     def conn(self) -> sqlite3.Connection:

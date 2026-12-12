@@ -49,7 +49,7 @@ async def test_registered_load_stores_both_markets_and_funding(monkeypatch, tmp_
     await loader.load(output)
 
     with closing(Database(output, read_only=True)) as db:
-        assert db.schema_version() == "12"
+        assert db.schema_version() == "13"
         candles, funding = CandleRepository(db), FundingRepository(db)
         for symbol in loader.SYMBOLS:
             assert candles.available_markets(symbol, "1h") == ["linear", "spot"]

@@ -1,0 +1,11 @@
+# Цикл funding/basis, разделы 4.4 и 5. Снимок Task 4 от 2026-12-10 11:36 UTC.
+# X задаётся в долях номинала после расчёта на train. Здесь включён только риск счёта.
+risk:
+  emergency_drawdown_pct: 15.0
+  pair_margin:
+    BTC/USDT:
+      collateral_ratio: 0.98
+      maintenance_margin: 0.0033
+    ETH/USDT:
+      collateral_ratio: 0.98
+      maintenance_margin: 0.0033

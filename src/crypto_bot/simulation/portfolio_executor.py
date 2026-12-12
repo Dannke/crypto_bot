@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal
-from math import isfinite
+from math import isclose, isfinite
 from typing import Any
 
 from ..config.env import Config
@@ -105,6 +105,7 @@ class PortfolioExecutor:
         # Defaults to the legacy-equivalent fee + slippage model (TASK 5).
         self._costs: ExecutionCostModel = cost_model or CompositeCostModel.legacy_default()
         self._emergency_halt = False
+        self._group_stopped_at: dict[str, int] = {}
         self._instrument_cache = instrument_cache
         # Track rejected intents for renormalization
         self._rejected_intents: list[PositionIntent] = []
@@ -170,6 +171,11 @@ class PortfolioExecutor:
 
         if self._emergency_halt:
             return reject("pair: emergency drawdown halt active")
+        stopped_at = self._group_stopped_at.get(symbol)
+        if stopped_at is not None and (
+            timestamp_ms <= stopped_at or timestamp_ms % 86_400_000 != 3_600_000
+        ):
+            return reject("pair: wait for the next 01:00 UTC decision after group stop")
         opened = [p for p in self._tracker.positions if p.is_open]
         if len(opened) + 2 > self._settings.risk.max_open_positions:
             return reject("pair: max open positions reached")
@@ -289,8 +295,37 @@ class PortfolioExecutor:
                     )
         except (sqlite3.IntegrityError, ValueError) as exc:
             raise reject(f"pair close rolled back: {exc}") from exc
-        self._tracker.replace_positions(legs, closed, at)
+        self._tracker.replace_positions(legs, closed)
+        if reason == "group_stop":
+            self._group_stopped_at[legs[0].symbol] = closed_at_ms
         return {"closed": len(closed), "closed_pnl": sum(leg.pnl_abs or 0.0 for leg in closed)}
+
+    def stop_losing_pairs(
+        self, prices: Mapping[tuple[str, str, str], float], as_of: int,
+    ) -> int:
+        """Stop groups at the close, relative to their opening spot notional."""
+        threshold = self._settings.risk.group_stop_fraction
+        if threshold is None:
+            return 0
+        groups: dict[str, list[PaperPosition]] = {}
+        for leg in self._tracker.positions:
+            if leg.is_open and leg.leg_group is not None:
+                groups.setdefault(leg.leg_group, []).append(leg)
+        stopped = 0
+        for group, legs in groups.items():
+            spot = next(leg for leg in legs if leg.market == "spot")
+            limit = threshold * spot.size * spot.entry_price
+            pnl = sum(
+                leg.unrealized_pnl_abs(prices[leg.price_key]) + leg.funding_abs - leg.entry_fee_abs
+                for leg in legs
+            )
+            if -pnl >= limit or isclose(-pnl, limit, rel_tol=1e-12, abs_tol=1e-12):
+                self.close_pair(
+                    group, {leg.market: prices[leg.price_key] for leg in legs},
+                    closed_at_ms=as_of, reason="group_stop",
+                )
+                stopped += 1
+        return stopped
 
     def pair_account(
         self, prices: Mapping[tuple[str, str, str], float],

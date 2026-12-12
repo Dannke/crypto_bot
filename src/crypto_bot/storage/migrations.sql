@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS positions (
     take          REAL    NOT NULL,
     status        TEXT    NOT NULL DEFAULT 'open'
                   CHECK (status IN ('proposed','open','closed','rejected','cancelled')),
-    closed_by     TEXT        CHECK (closed_by IS NULL OR closed_by IN ('stop_loss','take_profit','manual','signal','emergency_drawdown','rebalance','timeout_fallback','reversion','time_stop')),
+    closed_by     TEXT CHECK (closed_by IS NULL OR closed_by IN (
+        'stop_loss','take_profit','manual','signal','emergency_drawdown',
+        'rebalance','timeout_fallback','reversion','time_stop','group_stop','liquidation'
+    )),
     opened_at_ms  INTEGER NOT NULL,
     closed_at_ms  INTEGER,
     exit_price    REAL,
@@ -203,3 +206,6 @@ INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
 -- намеренно: CREATE UNIQUE INDEX упал бы на первой же старой БД с дублями раньше,
 -- чем их можно удалить. Удаление дублей, индекс и штамп версии 11 — одна
 -- транзакция в _migrate_v11 в db.py.
+
+-- v12: добавление market, leg_group и индекса открытых позиций выполняет _migrate_v12.
+-- v13: групповой стоп и ликвидация. _migrate_v13 атомарно расширяет CHECK и ставит версию.

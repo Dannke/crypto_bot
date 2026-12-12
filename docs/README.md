@@ -38,7 +38,8 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 | Task 2, метрики вердикта | Реализация из `feat/verdict-metrics` влита в `feat/market-attribute` | Использовать при проверке вердикта funding/basis |
 | Task 3, рынок инструмента и схема v12 | `feat/market-attribute`, реализация `04fd183`, обзор `60a4310` | Использовать раздельные ряды для spot и linear |
 | Task 4, данные BTC и ETH | [Отчёт G1](research/funding-basis/cycle-1/data-g1.md) | Использовать локальную `data/funding_basis.db` |
-| Task 5, исполнение пары и учёт | Тесты пары и [поправка к закрытию MR](research/mean-reversion/cycle-2/4-closure.md#поправка-2026-12-11-utc-комиссии-в-эквити) | [Task 6](research/funding-basis/plan.md#task-6--риск-пары-и-счёта--m--pr-c), общий стоп и запас маржи пары |
+| Task 5, исполнение пары и учёт | Тесты пары и [поправка к закрытию MR](research/mean-reversion/cycle-2/4-closure.md#поправка-2026-12-11-utc-комиссии-в-эквити) | Отдельно воспроизвести исторический CSM |
+| Task 6, риск пары и счёта | [Конфиг риска](../config/funding_basis.yaml), [синтетические проверки](../tests/test_simulation/test_pair_risk.py) | Подключить `cash_and_carry_v0` в Task 7. Значение `risk.group_stop_fraction` получить по правилу §4.4 на train |
 
 Команды установки и локальной проверки находятся в [корневом README](../README.md).
 

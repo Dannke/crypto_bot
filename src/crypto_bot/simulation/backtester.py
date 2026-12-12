@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite, ulp
 
 from ..config.env import Config
 from ..config.schemas import RegimeConfig
@@ -143,6 +144,13 @@ class Backtester:
 
         # Emergency drawdown halt flag (sticky - once triggered, never re-triggers)
         self._emergency_halt_triggered = False
+        self.min_margin_buffer: float | None = None
+        self.min_quote_balance: float | None = None
+        self.group_stop_count = 0
+        self._pair_margin = {
+            symbol: (rates.collateral_ratio, rates.maintenance_margin)
+            for symbol, rates in config.settings.risk.pair_margin.items()
+        }
 
         settings = config.settings
         quote = settings.universe.quote.upper()
@@ -299,7 +307,8 @@ class Backtester:
         )
         self._repos.equity.insert(
             currency=self._quote, equity=equity_now,
-            drawdown_pct=0.0, mode=Mode.PAPER, ts_ms=as_of,
+            drawdown_pct=self._drawdown_pct(equity_now) if self._pair_margin else 0.0,
+            mode=Mode.PAPER, ts_ms=as_of,
         )
 
     def _pair_prices(self, symbol: str, timeframe: str, as_of: int) -> dict[str, float]:
@@ -314,6 +323,8 @@ class Backtester:
         """Execute a two-market entry at this tick's closed prices."""
         if not isinstance(self._executor, PortfolioExecutor):
             raise ValueError("pair execution requires portfolio mode")
+        if self._pair_margin and (symbol not in self._pair_margin or timeframe != "1h"):
+            raise ValueError(f"missing 1h pair margin settings for {symbol} {timeframe}")
         return self._executor.open_pair(
             symbol, timeframe, self._pair_prices(symbol, timeframe, as_of),
             timestamp_ms=as_of, equity=self._mark_to_market_equity(as_of),
@@ -330,6 +341,75 @@ class Backtester:
             leg_group, self._pair_prices(leg.symbol, leg.timeframe, as_of),
             closed_at_ms=as_of, reason=reason,
         )
+
+    def _drawdown_pct(self, equity: float) -> float:
+        peak = self._executor.tracker.peak_equity
+        return 100.0 * ((peak - equity) / peak) if peak > 0 and equity < peak else 0.0
+
+    def _halt_account(
+        self, reason: str, as_of: int, marks: dict[tuple[str, str, str], float],
+    ) -> None:
+        current_prices: dict[str, dict[str, float]] = {}
+        for (symbol, tf, market), price in marks.items():
+            if market == "linear":
+                current_prices.setdefault(symbol, {})[tf] = price
+        if isinstance(self._executor, PortfolioExecutor):
+            self._executor.close_all_positions(
+                reason, current_prices, closed_at_ms=as_of, market_prices=marks,
+            )
+        else:
+            self._executor.close_all_positions(reason, current_prices, closed_at_ms=as_of)
+        self._emergency_halt_triggered = True
+        self._executor.emergency_halt = True
+        logger.warning("bt: account halted at %d: %s", as_of, reason)
+
+    def _check_drawdown(self, as_of: int, marks: dict[tuple[str, str, str], float]) -> None:
+        if self._emergency_halt_triggered:
+            return
+        current = self._executor.tracker.mark_to_market(marks)
+        if self._drawdown_pct(current) >= self._config.settings.risk.emergency_drawdown_pct:
+            self._halt_account("emergency_drawdown", as_of, marks)
+
+    def _check_pair_risk(self, as_of: int, *, intrabar: bool) -> None:
+        """Check K1 before decisions and evaluate new fills only at their close."""
+        if self._emergency_halt_triggered or not isinstance(self._executor, PortfolioExecutor):
+            return
+        marks: dict[tuple[str, str, str], float] = {}
+        stress: dict[tuple[str, str, str], float] = {}
+        for leg in self._executor.tracker.positions:
+            if not leg.is_open:
+                continue
+            bars = self._source.slice(as_of, leg.symbol, leg.timeframe, limit=1, market=leg.market)
+            if not bars or bars[-1].timestamp + 3_600_000 != as_of:
+                raise ValueError(f"missing {leg.market} 1h bar for {leg.symbol} at {as_of}")
+            bar = bars[-1]
+            if not (0 < bar.low <= bar.close <= bar.high and isfinite(bar.high)):
+                raise ValueError(f"invalid {leg.market} 1h bar for {leg.symbol} at {as_of}")
+            marks[leg.price_key] = bar.close
+            extreme = bar.low if leg.side == Side.LONG else bar.high
+            stress[leg.price_key] = extreme if intrabar else bar.close
+
+        if stress:
+            account = self._executor.pair_account(stress, self._pair_margin)
+            cash = account.quote_balance
+            buffer = account.margin_buffer
+            if self.min_quote_balance is None or cash < self.min_quote_balance:
+                self.min_quote_balance = cash
+            # При взаимном погашении крупных сумм на границе возможна ошибка округления.
+            if abs(buffer) <= 8 * ulp(max(abs(cash), account.gross_exposure)):
+                buffer = 0.0
+            if self.min_margin_buffer is None or buffer < self.min_margin_buffer:
+                self.min_margin_buffer = buffer
+            if buffer <= 0:
+                self._halt_account("liquidation", as_of, stress)
+                return
+        self._check_drawdown(as_of, marks)
+        if not self._emergency_halt_triggered:
+            stopped = self._executor.stop_losing_pairs(marks, as_of)
+            self.group_stop_count += stopped
+            if stopped:
+                # Комиссии и проскальзывание выхода тоже могут пересечь порог счёта.
+                self._check_drawdown(as_of, marks)
 
     def _load_funding(self) -> None:
         """Load the run DB's funding events, ``FUNDING_LOOKBACK_MS`` before the window.
@@ -398,6 +478,14 @@ class Backtester:
                         except (AssertionError, Exception) as exc:
                             logger.info("bt: cannot load %s %s — %s", sym, tf, exc)
 
+            if self._pair_margin:
+                if self._mode != StrategyType.PORTFOLIO or self._timeframes != ["1h"]:
+                    raise ValueError("pair margin requires portfolio replay on 1h candles")
+                for symbol in self._symbols:
+                    if symbol not in self._pair_margin:
+                        raise ValueError(f"missing pair margin settings for {symbol}")
+                    if not self._source.is_loaded(symbol, "1h", market="spot"):
+                        await self._source.load_all_async(symbol, "1h", market="spot")
             self._load_funding()
 
             # Unified clock: ticks on every bar close across ALL timeframes
@@ -405,6 +493,12 @@ class Backtester:
                 self._symbols[0], self._timeframes,
                 self._start_ms, self._end_ms,
             )
+            if self._pair_margin:
+                hour = 3_600_000
+                first = self._start_ms + (-self._start_ms % hour)
+                expected = range(first, self._end_ms + 1, hour)
+                if [ts for ts, _ in unified_clock] != list(expected):
+                    raise ValueError(f"missing linear 1h bar in replay clock for {self._symbols[0]}")
             fastest_tf = min(self._timeframes, key=lambda tf: timeframe_to_seconds(tf))
             terminal_tick = unified_clock[-1][0] if unified_clock else None
 
@@ -412,6 +506,8 @@ class Backtester:
             for as_of, fired_tfs in unified_clock:
                 # 0. Funding settlements up to this tick, before anything decides
                 self._accrue_funding(as_of)
+                if self._pair_margin:
+                    self._check_pair_risk(as_of, intrabar=True)
                 try:
                     # 1. Build features for ALL symbols (needed for correlation),
                     #    but only pass fired TFs into the pipeline
@@ -471,37 +567,8 @@ class Backtester:
                     bar_count += 1
                     continue
 
-                # Emergency drawdown check FIRST — before pipeline (sticky halt)
-                # Uses mark-to-market equity with THIS tick's bar close so we
-                # catch intrabar equity drops BEFORE SL/TP fires at the same
-                # timestamp.
-                tracker = self._executor.tracker
-                peak = tracker.peak_equity
-                mtm_prices = self._open_position_prices(as_of)
-                # Тот же расчёт, что у записи эквити: фандинг внутри (F3)
-                current = tracker.mark_to_market(mtm_prices)
-                if (not self._emergency_halt_triggered and peak > 0 and current < peak):
-                    dd_pct = (peak - current) / peak * 100.0
-                    if dd_pct >= self._config.settings.risk.emergency_drawdown_pct:
-                        self._emergency_halt_triggered = True
-                        self._executor.emergency_halt = True
-                        logger.warning(
-                            "bt: emergency drawdown %.2f%% >= %.2f%% — closing ALL positions (halt sticky)",
-                            dd_pct, self._config.settings.risk.emergency_drawdown_pct,
-                        )
-                        current_prices: dict[str, dict[str, float]] = {}
-                        for (sym, tf, market), price in mtm_prices.items():
-                            if market == "linear":
-                                current_prices.setdefault(sym, {})[tf] = price
-                        if isinstance(self._executor, PortfolioExecutor):
-                            self._executor.close_all_positions(
-                                "emergency_drawdown", current_prices, closed_at_ms=as_of,
-                                market_prices=mtm_prices,
-                            )
-                        else:
-                            self._executor.close_all_positions(
-                                "emergency_drawdown", current_prices, closed_at_ms=as_of,
-                            )
+                if not self._pair_margin:
+                    self._check_drawdown(as_of, self._open_position_prices(as_of))
 
                 # Post-only: заявки, размещённые на прошлых барах, получают шанс
                 # исполниться на текущем — до того, как будет принято новое
@@ -518,6 +585,9 @@ class Backtester:
                             self._run_portfolio_tick(features_map, symbol_candles, as_of)
                     except Exception as exc:
                         logger.exception("bt: pipeline failed at ts=%d: %s", as_of, exc)
+
+                if self._pair_margin:
+                    self._check_pair_risk(as_of, intrabar=False)
 
                 # SL/TP for ALL open positions
                 for pos in list(self._executor.tracker.positions):
@@ -540,7 +610,11 @@ class Backtester:
                 self._record_equity(as_of, terminal=as_of == terminal_tick)
                 bar_count += 1
 
-
+            if self._pair_margin:
+                logger.info(
+                    "bt: group stops=%d min margin buffer=%s USDT min cash=%s USDT",
+                    self.group_stop_count, self.min_margin_buffer, self.min_quote_balance,
+                )
             summary = self._executor.tracker.get_summary()
             closed_positions = [p for p in self._executor.tracker.positions if p.is_closed]
             logger.info(

@@ -117,7 +117,7 @@ class TestLegacyDatabaseIsActuallyMigrated:
 
         db = Database(path)
         try:
-            assert db.schema_version() == "12"
+            assert db.schema_version() == "13"
             assert _closed_by_accepts(db, reason), (
                 f"closed_by={reason!r} отклонён CHECK-констрейнтом: миграция v10 "
                 "отчиталась об успехе, не пересоздав таблицу"
@@ -136,13 +136,12 @@ class TestLegacyDatabaseIsActuallyMigrated:
 
         conn = sqlite3.connect(path)
         try:
-            with pytest.raises(sqlite3.IntegrityError):
-                with conn:
-                    conn.execute(
-                        """INSERT INTO positions (symbol, timeframe, side, size, entry_price,
-                                                  stop, take, status, closed_by, opened_at_ms, mode)
-                           VALUES ('ETH/USDT','1h','LONG',1.0,100.0,95.0,110.0,'closed','reversion',1,'paper')"""
-                    )
+            with pytest.raises(sqlite3.IntegrityError), conn:
+                conn.execute(
+                    """INSERT INTO positions (symbol, timeframe, side, size, entry_price,
+                                              stop, take, status, closed_by, opened_at_ms, mode)
+                       VALUES ('ETH/USDT','1h','LONG',1.0,100.0,95.0,110.0,'closed','reversion',1,'paper')"""
+                )
         finally:
             conn.close()
 
@@ -153,7 +152,7 @@ class TestLegacyDatabaseIsActuallyMigrated:
 
         db = Database(path)
         try:
-            assert db.schema_version() == "12"
+            assert db.schema_version() == "13"
             assert _closed_by_accepts(db, "reversion")
             # Ссылающаяся строка должна пережить своп таблицы.
             assert db.conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
@@ -183,7 +182,7 @@ class TestFreshDatabase:
     def test_new_db_accepts_new_close_reasons(self, tmp_path, reason) -> None:
         db = Database(tmp_path / "fresh.db")
         try:
-            assert db.schema_version() == "12"
+            assert db.schema_version() == "13"
             assert _closed_by_accepts(db, reason)
         finally:
             db.close()
@@ -196,7 +195,7 @@ class TestFreshDatabase:
 
         second = Database(path)
         try:
-            assert second.schema_version() == "12"
+            assert second.schema_version() == "13"
             assert _closed_by_accepts(second, "time_stop")
         finally:
             second.close()

@@ -182,7 +182,7 @@ def test_v11_database_without_candles_reaches_v12(tmp_path) -> None:
 
     db = Database(path)
     try:
-        assert db.schema_version() == "12"
+        assert db.schema_version() == "13"
         position = Repositories(db).positions.list_open()[0]
         assert (position.symbol, position.market, position.leg_group) == ("BTC/USDT", "linear", None)
         market = next(row for row in db.conn.execute("PRAGMA table_info(candles)") if row[1] == "market")
@@ -204,7 +204,7 @@ def test_v12_runs_again_after_older_code_stamps_lower(tmp_path) -> None:
 
     db = Database(path)
     try:
-        assert db.schema_version() == "12"
+        assert db.schema_version() == "13"
         rows = db.conn.execute("SELECT market, close FROM candles").fetchall()
         assert [tuple(row) for row in rows] == [("linear", 101.0)] * 3  # не пересобрана, метки целы
         assert Repositories(db).positions.list_open()[0].market == "spot"

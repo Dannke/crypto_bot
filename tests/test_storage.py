@@ -5,6 +5,7 @@ its domain type (insert -> read back) with correct status/reason fields.
 """
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 
 import pytest
@@ -32,15 +33,85 @@ def repos(tmp_path):
 # --------------------------------------------------------------------------- #
 # Schema / migration
 # --------------------------------------------------------------------------- #
-def test_schema_version_is_one(repos):
-    assert repos.db.schema_version() == "12"
+def test_schema_version_is_current(repos):
+    assert repos.db.schema_version() == "13"
 
 
 def test_migration_is_idempotent(repos):
     # Re-running migrate via a fresh Database on the same file must not error.
     db2 = Database(db_path=repos.db.db_path)
-    assert db2.schema_version() == "12"
+    assert db2.schema_version() == "13"
     db2.close()
+
+
+@pytest.mark.parametrize("reason", ["group_stop", "liquidation"])
+def test_new_database_accepts_pair_exit_reason(repos, reason):
+    pid = repos.positions.insert(
+        symbol="BTC/USDT", timeframe="1h", side=Side.LONG, size=1,
+        entry_price=100, stop=0, take=0, mode=Mode.PAPER, market="spot",
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        repos.positions.close(pid, reason="unknown")
+    assert repos.positions.close(pid, reason=reason)
+    assert repos.db.conn.execute(
+        "SELECT closed_by FROM positions WHERE id=?", (pid,),
+    ).fetchone()[0] == reason
+
+
+def test_v12_keeps_pair_legs_and_references_when_check_is_rebuilt(tmp_path, monkeypatch):
+    path = tmp_path / "v12.db"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(Database, "_migrate_v13", lambda _: None, raising=False)
+        old_db = Database(path)
+        try:
+            assert old_db.schema_version() == "12"
+            repos = Repositories(old_db)
+            position = {
+                "symbol": "BTC/USDT", "timeframe": "1h", "size": 1.0,
+                "entry_price": 100.0, "stop": 0.0, "take": 0.0,
+                "mode": Mode.PAPER, "leg_group": "btc-pair",
+            }
+            spot = repos.positions.insert(**position, market="spot", side=Side.LONG)
+            perp = repos.positions.insert(**position, market="linear", side=Side.SHORT)
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                repos.positions.close(perp, reason="group_stop")
+            trade = repos.trades.insert(
+                position_id=spot, symbol="BTC/USDT", side=Side.LONG,
+                order_type=OrderType.MARKET, size=1, price=100, mode=Mode.PAPER, market="spot",
+            )
+            with old_db.conn:
+                old_db.conn.execute(
+                    "INSERT INTO funding_payments (position_id, funding_time_ms, amount) VALUES (?, 1, 0.25)",
+                    (perp,),
+                )
+                removed = repos.positions.insert(
+                    **(position | {"symbol": "ETH/USDT"}), market="spot", side=Side.LONG,
+                )
+                old_db.conn.execute("DELETE FROM positions WHERE id=?", (removed,))
+        finally:
+            old_db.close()
+
+    db = Database(path)
+    try:
+        assert db.schema_version() == "13"
+        assert db.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert db.conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.conn.execute(
+            "SELECT position_id FROM trades WHERE id=?", (trade,),
+        ).fetchone()[0] == spot
+        assert tuple(db.conn.execute("SELECT position_id, amount FROM funding_payments").fetchone()) == (perp, 0.25)
+        assert [tuple(row) for row in db.conn.execute(
+            "SELECT id, market, leg_group FROM positions ORDER BY id",
+        )] == [(spot, "spot", "btc-pair"), (perp, "linear", "btc-pair")]
+
+        repos = Repositories(db)
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            repos.positions.insert(**position, market="spot", side=Side.LONG)
+        assert repos.positions.close(spot, reason="group_stop")
+        assert repos.positions.close(perp, reason="liquidation")
+        assert repos.positions.insert(**position, market="spot", side=Side.LONG) > removed
+    finally:
+        db.close()
 
 
 # --------------------------------------------------------------------------- #
