@@ -20,7 +20,7 @@
 | Mean reversion, цикл 1 (регистрации v1–v4) | **INVALIDATED** — дефект статистики сигнала, гипотеза не тестировалась | [`research/mean-reversion/cycle-1/closure.md`](research/mean-reversion/cycle-1/closure.md) |
 | Mean reversion, цикл 2 | **REJECTED** — Sharpe(test) −0.1858, Sharpe(validation) −0.2337 | [`research/mean-reversion/cycle-2/4-closure.md`](research/mean-reversion/cycle-2/4-closure.md) |
 | Funding carry, цикл 1 — межсекционный carry по фандингу | **ОТЛОЖЕН** — Task 0 записан до измерений; развилка Р1 решена в пользу cash-and-carry | [`research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md`](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md) |
-| Funding/basis, цикл 1 — cash-and-carry на BTC и ETH | **В РАБОТЕ** — Task 0': гипотеза, decision rule и гейты зафиксированы до измерений; модель капитала К1 | [`research/funding-basis/cycle-1/1-hypothesis-and-decision-rule.md`](research/funding-basis/cycle-1/1-hypothesis-and-decision-rule.md) |
+| Funding/basis, цикл 1 — cash-and-carry на BTC и ETH | **В РАБОТЕ** — G0–G4 пройдены, регистрация V0, модель капитала К1 | [`research/funding-basis/cycle-1/1-hypothesis-and-decision-rule.md`](research/funding-basis/cycle-1/1-hypothesis-and-decision-rule.md) |
 
 Test-сегмент 2025-11-24..2026-09-17 для mean reversion израсходован. Следующее направление —
 funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](research/mean-reversion/plan.md),
@@ -41,7 +41,8 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 | Task 5, исполнение пары и учёт | Тесты пары и [поправка к закрытию MR](research/mean-reversion/cycle-2/4-closure.md#поправка-2026-12-11-utc-комиссии-в-эквити) | Отдельно воспроизвести исторический CSM |
 | Task 6, риск пары и счёта | [Конфиг риска](../config/funding_basis.yaml), [синтетические проверки](../tests/test_simulation/test_pair_risk.py) | Порог стопа рассчитан в G2, зафиксировать его при регистрации |
 | Task 7, `cash_and_carry_v0` | [Профиль К1](../config/funding_basis.yaml), [тесты решений](../tests/test_simulation/test_cash_and_carry.py) | По правилу G3 выбран V0 |
-| Task 8, G0–G4 | [Протокол и полный вывод](research/funding-basis/cycle-1/2-gates.md) | Проверки пройдены. Далее Task 9 по [плану](research/funding-basis/plan.md), регистрация V0 |
+| Task 8, G0–G4 | [Протокол и полный вывод](research/funding-basis/cycle-1/2-gates.md) | Проверки пройдены, выбран V0 |
+| Task 9, регистрация | [Конфигурация и решение C1–C7](research/funding-basis/cycle-1/3-preregistration.md) | Исторический прогон и отдельный файл последних начислений относятся к Task 10 |
 
 Команды установки и локальной проверки находятся в [корневом README](../README.md).
 

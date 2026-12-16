@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, overload
@@ -45,6 +46,7 @@ from ..storage.db import Database
 from .historical_source import HistoricalCandleSource
 
 logger = get_logger(__name__)
+WindowCompleted = Callable[[Path, Backtester, int, int], None]
 
 
 def pin_candles(
@@ -200,6 +202,7 @@ async def _run_single_window(
     maintenance_margin_buffer_pct: float = 0.1,
     funding_source: HistoricalFundingSource | None = None,
     instrument_cache: InstrumentCache | None = None,
+    window_completed: WindowCompleted | None = None,
 ) -> PnLSummary:
     """Run a single backtest window.
 
@@ -248,7 +251,10 @@ async def _run_single_window(
     else:
         cost_model = CompositeCostModel.legacy_default()
     bt._executor._costs = cost_model  # type: ignore[attr-defined]
-    return await bt.run_async()
+    summary = await bt.run_async()
+    if window_completed is not None:
+        window_completed(Path(db_path), bt, start_ms, end_ms)
+    return summary
 
 
 def run_walk_forward(
@@ -277,6 +283,7 @@ def run_walk_forward(
     funding_source: HistoricalFundingSource | None = None,
     # Instrument specs for every window: a snapshot pins the admitted universe
     instrument_cache: InstrumentCache | None = None,
+    window_completed: WindowCompleted | None = None,
 ) -> WalkForwardResult:
     """Run walk-forward analysis on calendar windows (2-way or 3-way split).
 
@@ -368,6 +375,7 @@ def run_walk_forward(
         maintenance_margin_buffer_pct=maintenance_margin_buffer_pct,
         funding_source=funding_source,
         instrument_cache=instrument_cache,
+        window_completed=window_completed,
     ))
 
     # Run validation window (3-way only)
@@ -386,6 +394,7 @@ def run_walk_forward(
             maintenance_margin_buffer_pct=maintenance_margin_buffer_pct,
             funding_source=funding_source,
             instrument_cache=instrument_cache,
+            window_completed=window_completed,
         ))
 
     # Run test window
@@ -402,6 +411,7 @@ def run_walk_forward(
         maintenance_margin_buffer_pct=maintenance_margin_buffer_pct,
         funding_source=funding_source,
         instrument_cache=instrument_cache,
+        window_completed=window_completed,
     ))
 
     # Get strategy name
