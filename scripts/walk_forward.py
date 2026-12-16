@@ -37,6 +37,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +46,7 @@ from crypto_bot.config.env import Config
 from crypto_bot.config.settings import load_settings
 from crypto_bot.core.enums import Mode, StrategyType
 from crypto_bot.data.instruments import InstrumentCache
+from crypto_bot.features.context import SymbolMarketContext
 from crypto_bot.simulation.historical_source import HistoricalCandleSource
 from crypto_bot.simulation.market_constants import MARKET_QUOTE_VOLUME
 from crypto_bot.simulation.walk_forward import (
@@ -124,7 +126,11 @@ def main() -> None:
         "--maintenance-margin-buffer", type=float, default=0.1,
         help="Maintenance margin buffer (fraction, e.g., 0.1 = 10%%)"
     )
+    parser.add_argument("--carry-profile", choices=("production", "diagnostic_widened"))
+    parser.add_argument("--terminal-funding", type=Path, help="Pinned final settlement artifact for carry")
     args = parser.parse_args()
+    if args.terminal_funding and not args.carry_profile:
+        parser.error("--terminal-funding requires --carry-profile")
 
     if not 0 < args.split < 1:
         parser.error("--split must be between 0 and 1 (exclusive)")
@@ -155,73 +161,83 @@ def main() -> None:
     # Default universe: symbols from market_constants
     symbols = args.symbols or list(MARKET_QUOTE_VOLUME.keys())
 
-    # --- Load config ---
-    config_obj = load_settings(yaml_path=Path(args.config))
-    settings = config_obj.settings
-
-    # Apply overrides
-    d = settings.model_dump()
-    for ov in args.override:
-        key, val = ov.split("=", 1)
-        parts = key.split("__")
-        target = d
-        for p in parts[:-1]:
-            target = target[p]
-            if isinstance(target, str):
-                raise TypeError(f"Override {ov}: intermediate key {p} resolves to a string, not a dict")
-        # Try numeric type
-        try:
-            typed_val = int(val) if "." not in val else float(val)
-        except ValueError:
-            typed_val = val
-        target[parts[-1]] = typed_val
-    settings = settings.__class__.model_validate(d)
-
-    # Ensure PAPER mode for backtesting
-    settings.runtime.mode = Mode.PAPER
-    config = Config(settings=settings, env=config_obj.env)
-
     strategy_mode = StrategyType(args.mode)
+    enable_funding = args.enable_funding and not args.disable_funding
+    window_completed = None
+    if args.carry_profile:
+        from scripts.carry_run import prepare
 
-    # --- Fetch candles for all symbols ---
-    print(f"Loading candles for {len(symbols)} symbols ({args.timeframe}) from {args.db} ...")
-    all_candles = fetch_all_candles(args.db, symbols, args.timeframe)
-    if not all_candles.get(symbols[0], []):
-        print(f"FAIL: no candles found for {symbols[0]}")
-        sys.exit(1)
+        try:
+            config, source, funding_source, instrument_cache, window_completed = prepare(args, start_ms, end_ms)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
+    else:
+        # --- Load config ---
+        config_obj = load_settings(yaml_path=Path(args.config))
+        settings = config_obj.settings
+        if settings.portfolio.strategy_name == "cash_and_carry_v0":
+            parser.error("cash-and-carry requires --carry-profile")
 
-    # --- Build candle source for all symbols ---
-    source = HistoricalCandleSource()
-    for sym, candles in all_candles.items():
-        source.load_all(sym, args.timeframe, candles)
+        # Apply overrides
+        d = settings.model_dump()
+        for ov in args.override:
+            key, val = ov.split("=", 1)
+            parts = key.split("__")
+            target = d
+            for p in parts[:-1]:
+                target = target[p]
+                if isinstance(target, str):
+                    raise TypeError(f"Override {ov}: intermediate key {p} resolves to a string, not a dict")
+            # Try numeric type
+            try:
+                typed_val = int(val) if "." not in val else float(val)
+            except ValueError:
+                typed_val = val
+            target[parts[-1]] = typed_val
+        settings = settings.__class__.model_validate(d)
+        if settings.portfolio.strategy_name == "cash_and_carry_v0":
+            parser.error("cash-and-carry cannot be enabled through --override")
+
+        # Ensure PAPER mode for backtesting
+        settings.runtime.mode = Mode.PAPER
+        config = Config(settings=settings, env=config_obj.env)
+
+
+        # --- Fetch candles for all symbols ---
+        print(f"Loading candles for {len(symbols)} symbols ({args.timeframe}) from {args.db} ...")
+        all_candles = fetch_all_candles(args.db, symbols, args.timeframe)
+        if not all_candles.get(symbols[0], []):
+            print(f"FAIL: no candles found for {symbols[0]}")
+            sys.exit(1)
+
+        # --- Build candle source for all symbols ---
+        source = HistoricalCandleSource()
+        for sym, candles in all_candles.items():
+            source.load_all(sym, args.timeframe, candles)
+
+        # F0: every window runs on a fresh database, so funding comes from --db
+        funding_source = None
+        if enable_funding:
+            funding_source = fetch_funding_source(args.db, symbols)
+            counts = {sym: len(funding_source.events_up_to(2**63 - 1, sym)) for sym in symbols}
+            print(f"Funding events loaded from {args.db}: {counts}")
+
+        # Instrument specs: a pinned snapshot, or the live cache (backlog item 3)
+        instrument_cache = None
+        if args.instrument_snapshot:
+            instrument_cache = InstrumentCache.from_snapshot(
+                args.instrument_snapshot, expected_sha256=args.instrument_snapshot_sha256,
+            )
+            print(f"Instrument specs: {args.instrument_snapshot} sha256 {instrument_cache.snapshot_sha256} "
+                  f"source {instrument_cache.api_base_url or 'not recorded'}")
+        else:
+            print("Instrument specs: live 24 h cache (--live-instruments) — exploratory, not reproducible")
 
     # --- Build market_map for all symbols ---
-    from crypto_bot.features.context import SymbolMarketContext
     market_map: dict[str, SymbolMarketContext] = {}
     for sym in symbols:
         qv = MARKET_QUOTE_VOLUME.get(sym, 1_000_000_000)
         market_map[sym] = SymbolMarketContext(quote_volume_24h=qv)
-
-    # R0.5: Funding options
-    enable_funding = args.enable_funding and not args.disable_funding
-
-    # F0: every window runs on a fresh database, so funding comes from --db
-    funding_source = None
-    if enable_funding:
-        funding_source = fetch_funding_source(args.db, symbols)
-        counts = {sym: len(funding_source.events_up_to(2**63 - 1, sym)) for sym in symbols}
-        print(f"Funding events loaded from {args.db}: {counts}")
-
-    # Instrument specs: a pinned snapshot, or the live cache (backlog item 3)
-    instrument_cache = None
-    if args.instrument_snapshot:
-        instrument_cache = InstrumentCache.from_snapshot(
-            args.instrument_snapshot, expected_sha256=args.instrument_snapshot_sha256,
-        )
-        print(f"Instrument specs: {args.instrument_snapshot} sha256 {instrument_cache.snapshot_sha256} "
-              f"source {instrument_cache.api_base_url or 'not recorded'}")
-    else:
-        print("Instrument specs: live 24 h cache (--live-instruments) — exploratory, not reproducible")
 
     result = run_walk_forward(
         config,
@@ -241,6 +257,7 @@ def main() -> None:
         end_ms=end_ms,
         funding_source=funding_source,
         instrument_cache=instrument_cache,
+        window_completed=window_completed,
     )
 
     def tf(ts: int) -> str:

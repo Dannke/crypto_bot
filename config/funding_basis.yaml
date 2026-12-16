@@ -1,7 +1,9 @@
 # Цикл funding/basis, разделы 4.4 и 5. Снимок Task 4 от 2026-12-10 11:36 UTC.
-# X задаётся в долях номинала после расчёта на train. Здесь включён только риск счёта.
+# Порог группового стопа в долях номинала, расчёт G2 в 2-gates.md.
 runtime:
   strategy_type: portfolio
+timeframes:
+  primary: [1h]
 universe:
   symbols: [BTC/USDT, ETH/USDT]
   auto_discover:
@@ -11,6 +13,7 @@ risk:
   enable_correlation_filter: true
   max_correlated_positions: 2
   emergency_drawdown_pct: 15.0
+  group_stop_fraction: 0.010570022702678636
   pair_margin:
     BTC/USDT:
       collateral_ratio: 0.98

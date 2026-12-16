@@ -127,6 +127,11 @@ def read_only(path: Path) -> sqlite3.Connection:
 
 
 def load_train(path: Path) -> tuple[HistoricalCandleSource, HistoricalFundingSource]:
+    return load_history(path, TRAIN_END)
+
+
+def load_history(path: Path, end: int) -> tuple[HistoricalCandleSource, HistoricalFundingSource]:
+    """Load both markets and settled funding up to the requested replay boundary."""
     source = HistoricalCandleSource()
     funding = HistoricalFundingSource()
     with closing(read_only(path)) as db:
@@ -135,10 +140,10 @@ def load_train(path: Path) -> tuple[HistoricalCandleSource, HistoricalFundingSou
                 rows = db.execute(
                     "SELECT ts_ms, open, high, low, close, volume FROM candles "
                     "WHERE symbol=? AND market=? AND timeframe='1h' AND ?<=ts_ms AND ts_ms<? ORDER BY ts_ms",
-                    (symbol, market, START, TRAIN_END),
+                    (symbol, market, START, end),
                 )
                 bars = []
-                for expected, row in zip(range(START, TRAIN_END, HOUR), rows, strict=True):
+                for expected, row in zip(range(START, end, HOUR), rows, strict=True):
                     ts, op, hi, lo, cl, volume = row
                     if (
                         ts != expected or not all(isfinite(x) for x in row[1:])
@@ -150,7 +155,7 @@ def load_train(path: Path) -> tuple[HistoricalCandleSource, HistoricalFundingSou
             rows = db.execute(
                 "SELECT funding_time_ms, funding_rate, mark_price FROM funding_rates "
                 "WHERE symbol=? AND ?<=funding_time_ms AND funding_time_ms<=? ORDER BY funding_time_ms",
-                (symbol, START, TRAIN_END),
+                (symbol, START, end),
             )
             events = [FundingEvent(symbol, *row) for row in rows]
             if not events or any(
@@ -215,14 +220,20 @@ def fill_cost(market: str, size: float, price: float, mark: float, side: Side) -
 
 def journal_economics(
     db: sqlite3.Connection, source: HistoricalCandleSource, funding: HistoricalFundingSource,
+    *, start: int | None = None, end: int | None = None, allow_group_stop: bool = False,
 ) -> tuple[tuple[RoundTrip, ...], float, float, float, int]:
+    start = TRAIN_START if start is None else start
+    end = TRAIN_END if end is None else end
+    exit_reasons = {"rebalance", "liquidation", "emergency_drawdown"}
+    if allow_group_stop:
+        exit_reasons.add("group_stop")
     groups: dict[str, dict[str, RoundTrip]] = defaultdict(dict)
     fills: dict[int, list[sqlite3.Row]] = defaultdict(list)
     commissions, slippage = [], []
     expected = {}
     db.row_factory = sqlite3.Row
     timestamps = [row[0] for row in db.execute("SELECT ts_ms FROM equity ORDER BY ts_ms")]
-    if timestamps != list(range(TRAIN_START, TRAIN_END + HOUR, HOUR)):
+    if timestamps != list(range(start, end + HOUR, HOUR)):
         raise GateError("G3: hourly journal grid does not match train")
     for fill in db.execute("SELECT * FROM trades ORDER BY id"):
         fills[fill["position_id"]].append(fill)
@@ -235,10 +246,12 @@ def journal_economics(
         if position["side"] != entry_side:
             raise GateError("G3: unexpected position side")
         opened, closed = position["opened_at_ms"], position["closed_at_ms"]
-        ended = TRAIN_END if closed is None else closed
-        if not (TRAIN_START < opened <= ended <= TRAIN_END) or opened % (HOUR * HOURS_PER_DAY) != HOUR:
+        ended = end if closed is None else closed
+        if position["status"] != ("open" if closed is None else "closed"):
+            raise GateError("G3: inconsistent position status")
+        if not (start < opened <= ended <= end) or opened % (HOUR * HOURS_PER_DAY) != HOUR:
             raise GateError("G3: invalid pair holding period")
-        if closed is not None and position["closed_by"] not in ("rebalance", "liquidation", "emergency_drawdown"):
+        if closed is not None and position["closed_by"] not in exit_reasons:
             raise GateError("G3: unexpected exit reason in diagnostic replay")
         if market in groups[group]:
             raise GateError("G3: duplicate market in pair journal")
