@@ -12,7 +12,7 @@
 
 Для задачи по конкретной стратегии достаточно её папки в `research/`.
 
-## Состояние на 2026-12-10
+## Состояние на 2026-12-16
 
 | стратегия | вердикт | документ |
 |---|---|---|
@@ -39,7 +39,8 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 | Task 3, рынок инструмента и схема v12 | `feat/market-attribute`, реализация `04fd183`, обзор `60a4310` | Использовать раздельные ряды для spot и linear |
 | Task 4, данные BTC и ETH | [Отчёт G1](research/funding-basis/cycle-1/data-g1.md) | Использовать локальную `data/funding_basis.db` |
 | Task 5, исполнение пары и учёт | Тесты пары и [поправка к закрытию MR](research/mean-reversion/cycle-2/4-closure.md#поправка-2026-12-11-utc-комиссии-в-эквити) | Отдельно воспроизвести исторический CSM |
-| Task 6, риск пары и счёта | [Конфиг риска](../config/funding_basis.yaml), [синтетические проверки](../tests/test_simulation/test_pair_risk.py) | Подключить `cash_and_carry_v0` в Task 7. Значение `risk.group_stop_fraction` получить по правилу §4.4 на train |
+| Task 6, риск пары и счёта | [Конфиг риска](../config/funding_basis.yaml), [синтетические проверки](../tests/test_simulation/test_pair_risk.py) | Значение `risk.group_stop_fraction` получить по правилу §4.4 на train |
+| Task 7, `cash_and_carry_v0` | [Профиль К1](../config/funding_basis.yaml), [тесты решений](../tests/test_simulation/test_cash_and_carry.py) | Task 8 по [плану](research/funding-basis/plan.md), сначала V0 |
 
 Команды установки и локальной проверки находятся в [корневом README](../README.md).
 

@@ -39,6 +39,7 @@ from .simulation.pnl import PnLTracker
 from .simulation.portfolio_executor import PortfolioExecutor
 from .simulation.price_simulator import PriceSimulator
 from .storage.db import Database, Repositories
+from .strategy.cash_and_carry import CASH_AND_CARRY_V0_STRATEGY_NAME
 
 logger = get_logger(__name__)
 
@@ -111,6 +112,8 @@ async def run_portfolio_orchestrator(config: Config) -> None:
     settings = config.settings
     logger.info("Starting portfolio orchestrator in %s mode", settings.runtime.mode)
     strategy_name = getattr(settings.portfolio, "strategy_name", "cross_sectional_momentum_v0")
+    if strategy_name == CASH_AND_CARRY_V0_STRATEGY_NAME:
+        raise OrchestratorError("cash-and-carry requires the paired funding replay")
     logger.info("Portfolio strategy: %s", strategy_name)
 
     # R8: Load persisted scheduler state

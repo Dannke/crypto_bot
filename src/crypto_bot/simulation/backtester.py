@@ -60,6 +60,7 @@ from ..simulation.pnl import PnLSummary, PnLTracker
 from ..simulation.portfolio_executor import PortfolioExecutionResult, PortfolioExecutor
 from ..storage.db import Database, Repositories
 from ..strategy.base import PortfolioStrategy
+from ..strategy.cash_and_carry import CASH_AND_CARRY_V0_STRATEGY_NAME, CashAndCarryStrategy
 from .historical_source import HistoricalCandleSource
 
 logger = get_logger(__name__)
@@ -153,6 +154,15 @@ class Backtester:
         }
 
         settings = config.settings
+        self._carry_strategy: CashAndCarryStrategy | None = None
+        if (
+            self._mode == StrategyType.PORTFOLIO
+            and settings.portfolio.strategy_name == CASH_AND_CARRY_V0_STRATEGY_NAME
+        ):
+            if not self._pair_margin or self._timeframes != [CashAndCarryStrategy.timeframe]:
+                raise ValueError("cash-and-carry requires pair margin settings and 1h candles")
+            if instrument_cache is None or instrument_cache.snapshot_sha256 is None:
+                raise ValueError("cash-and-carry requires an instrument snapshot")
         quote = settings.universe.quote.upper()
 
         # Build the full symbol set: test symbols + reference assets for correlations
@@ -205,6 +215,8 @@ class Backtester:
         else:
             self._portfolio_pipeline = build_portfolio_decision_pipeline(settings, regime_config=regime_config)
             self._portfolio_strategy = build_portfolio_strategy(settings)
+            if isinstance(self._portfolio_strategy, CashAndCarryStrategy):
+                self._carry_strategy = self._portfolio_strategy
             self._risk_engine: PortfolioRiskEngine = (
                 build_portfolio_risk_engine(settings)
                 if portfolio_limits is None
@@ -319,7 +331,9 @@ class Backtester:
                 prices[market] = bars[-1].close
         return prices
 
-    def open_pair(self, symbol: str, timeframe: str, as_of: int) -> PortfolioExecutionResult:
+    def open_pair(
+        self, symbol: str, timeframe: str, as_of: int, *, equity: float | None = None,
+    ) -> PortfolioExecutionResult:
         """Execute a two-market entry at this tick's closed prices."""
         if not isinstance(self._executor, PortfolioExecutor):
             raise ValueError("pair execution requires portfolio mode")
@@ -327,7 +341,8 @@ class Backtester:
             raise ValueError(f"missing 1h pair margin settings for {symbol} {timeframe}")
         return self._executor.open_pair(
             symbol, timeframe, self._pair_prices(symbol, timeframe, as_of),
-            timestamp_ms=as_of, equity=self._mark_to_market_equity(as_of),
+            timestamp_ms=as_of,
+            equity=self._mark_to_market_equity(as_of) if equity is None else equity,
         )
 
     def close_pair(self, leg_group: str, as_of: int, *, reason: str = "rebalance") -> dict[str, float | int]:
@@ -424,6 +439,8 @@ class Backtester:
                     sym, self._start_ms - self.FUNDING_LOOKBACK_MS, self._end_ms,
                 )
             except Exception as exc:
+                if self._carry_strategy is not None:
+                    raise ValueError(f"cannot load funding for cash-and-carry: {sym}") from exc
                 logger.info("bt: cannot load funding for %s — %s", sym, exc)
 
     def _price_at(self, symbol: str, timeframe: str, ts_ms: int) -> float:
@@ -443,6 +460,50 @@ class Backtester:
         one opened on it does not, and the stop sees the funding.
         """
         self._executor.accrue_funding(self._funding_source, as_of, self._price_at)
+
+    def _run_carry_tick(self, strategy: CashAndCarryStrategy, as_of: int) -> None:
+        if self._emergency_halt_triggered or not strategy.decision_due(as_of):
+            return
+        equity = self._mark_to_market_equity(as_of)
+        groups = {
+            leg.symbol: leg.leg_group
+            for leg in self._executor.tracker.positions if leg.is_open and leg.leg_group is not None
+        }
+        wanted = []
+        for symbol in self._symbols:
+            events = (
+                self._funding_source.events_between(
+                    as_of - strategy.funding_lookback_hours * 3_600_000 + 1, as_of, symbol,
+                ) if strategy.variant == "V1" else ()
+            )
+            try:
+                hold = strategy.should_hold(as_of, events)
+            except ValueError as exc:
+                raise ValueError(f"cash-and-carry signal unavailable for {symbol}: {exc}") from exc
+            if hold:
+                wanted.append(symbol)
+        for symbol, group in groups.items():
+            if symbol not in wanted:
+                self.close_pair(group, as_of)
+
+        at = datetime.fromtimestamp(as_of / 1000, tz=UTC)
+        stopped = {
+            leg.symbol for leg in self._executor.tracker.positions
+            if leg.leg_group is not None and leg.closed_by == "group_stop" and leg.exit_time == at
+        }
+        target = [symbol for symbol in wanted if symbol not in stopped]
+        entries = [symbol for symbol in target if symbol not in groups]
+        if not entries:
+            return
+        max_positions = self._config.settings.risk.max_open_positions
+        if 2 * len(target) > max_positions:
+            raise ValueError(f"cash-and-carry book rejected at {as_of}: risk.max_open_positions={max_positions}")
+        if not self._risk_engine.accepts_pair_book(target, as_of, equity):
+            raise ValueError(f"cash-and-carry book rejected at {as_of}: portfolio risk limits")
+        for symbol in entries:
+            result = self.open_pair(symbol, strategy.timeframe, as_of, equity=equity)
+            if not result.handled:
+                raise ValueError(f"cash-and-carry entry rejected for {symbol} at {as_of}: {result.message}")
 
     async def run_async(self) -> PnLSummary:
         """Execute the replay loop asynchronously."""
@@ -487,6 +548,16 @@ class Backtester:
                     if not self._source.is_loaded(symbol, "1h", market="spot"):
                         await self._source.load_all_async(symbol, "1h", market="spot")
             self._load_funding()
+            if self._carry_strategy is not None:
+                for symbol in self._symbols:
+                    if not self._funding_source.events_between(
+                        self._start_ms - self.FUNDING_LOOKBACK_MS, self._end_ms, symbol,
+                    ):
+                        raise ValueError(f"missing funding history for cash-and-carry: {symbol}")
+                    if self._carry_strategy.variant == "V1" and not self._funding_source.events_between(
+                        self._start_ms - self.FUNDING_LOOKBACK_MS, self._start_ms - 1, symbol,
+                    ):
+                        raise ValueError(f"missing funding warmup for cash-and-carry V1: {symbol}")
 
             # Unified clock: ticks on every bar close across ALL timeframes
             unified_clock = self._build_unified_clock(
@@ -508,83 +579,86 @@ class Backtester:
                 self._accrue_funding(as_of)
                 if self._pair_margin:
                     self._check_pair_risk(as_of, intrabar=True)
-                try:
-                    # 1. Build features for ALL symbols (needed for correlation),
-                    #    but only pass fired TFs into the pipeline
-                    features_map: dict[str, dict[str, FeatureSet]] = {}
-                    symbol_candles: dict[str, dict[str, list]] = {}
-
-                    for sym in self._all_symbols:
-                        sym_tf_candles: dict[str, list] = {}
-                        for tf in self._timeframes:
-                            candles = self._source.slice(as_of, sym, tf)
-                            if len(candles) >= 2:
-                                sym_tf_candles[tf] = candles
-                        if sym_tf_candles:
-                            symbol_candles[sym] = sym_tf_candles
-
-                    # Correlation reference timeframe — use fastest loaded
-                    tf_for_corr = fastest_tf
-                    btc_closes = closes_by_timestamp(symbol_candles, self._btc_sym, tf_for_corr) if self._btc_sym in symbol_candles else {}
-                    eth_closes = closes_by_timestamp(symbol_candles, self._eth_sym, tf_for_corr) if self._eth_sym in symbol_candles else {}
-
-                    for sym in self._symbols:
-                        if sym not in symbol_candles:
-                            continue
-                        # Only include timeframes that actually fired on this tick
-                        fired_features = {
-                            tf: symbol_candles[sym][tf]
-                            for tf in fired_tfs if tf in symbol_candles[sym]
-                        }
-                        if not fired_features:
-                            continue
-
-                        sym_closes = closes_by_timestamp(symbol_candles, sym, tf_for_corr)
-                        corr_btc = 1.0 if sym == self._btc_sym else aligned_correlation(sym_closes, btc_closes)
-                        corr_eth = 1.0 if sym == self._eth_sym else aligned_correlation(sym_closes, eth_closes)
-                        market = self._market_map.get(sym)
-
-                        try:
-                            features_map[sym] = self._builder.build_all(
-                                sym,
-                                fired_features,
-                                market=market,
-                                correlation_btc=corr_btc,
-                                correlation_eth=corr_eth,
-                            )
-                        except Exception as exc:
-                            logger.info("bt: skip sym=%s ts=%d — %s", sym, as_of, exc)
-
-                    if not features_map:
-                        if self._mode == StrategyType.PORTFOLIO and self._market_strategy:
-                            pass  # market strategies rebalance without features
-                        else:
-                            self._record_equity(as_of, terminal=as_of == terminal_tick)
-                            bar_count += 1
-                            continue
-                except Exception as exc:
-                    logger.info("bt: skip ts=%d — %s", as_of, exc)
-                    bar_count += 1
-                    continue
-
-                if not self._pair_margin:
-                    self._check_drawdown(as_of, self._open_position_prices(as_of))
-
-                # Post-only: заявки, размещённые на прошлых барах, получают шанс
-                # исполниться на текущем — до того, как будет принято новое
-                # решение. Без этого вызова они висят вечно, и стратегия с
-                # entry_execution=post_only не совершает ни одной сделки.
-                self._process_post_only(as_of)
-
-                # Pipeline — skip entirely if halted (flag already set)
-                if not self._emergency_halt_triggered:
+                if self._carry_strategy is not None:
+                    self._run_carry_tick(self._carry_strategy, as_of)
+                else:
                     try:
-                        if self._mode == StrategyType.CANDIDATE:
-                            self._run_candidate_tick(features_map, as_of)
-                        else:
-                            self._run_portfolio_tick(features_map, symbol_candles, as_of)
+                        # 1. Build features for ALL symbols (needed for correlation),
+                        #    but only pass fired TFs into the pipeline
+                        features_map: dict[str, dict[str, FeatureSet]] = {}
+                        symbol_candles: dict[str, dict[str, list]] = {}
+
+                        for sym in self._all_symbols:
+                            sym_tf_candles: dict[str, list] = {}
+                            for tf in self._timeframes:
+                                candles = self._source.slice(as_of, sym, tf)
+                                if len(candles) >= 2:
+                                    sym_tf_candles[tf] = candles
+                            if sym_tf_candles:
+                                symbol_candles[sym] = sym_tf_candles
+
+                        # Correlation reference timeframe — use fastest loaded
+                        tf_for_corr = fastest_tf
+                        btc_closes = closes_by_timestamp(symbol_candles, self._btc_sym, tf_for_corr) if self._btc_sym in symbol_candles else {}
+                        eth_closes = closes_by_timestamp(symbol_candles, self._eth_sym, tf_for_corr) if self._eth_sym in symbol_candles else {}
+
+                        for sym in self._symbols:
+                            if sym not in symbol_candles:
+                                continue
+                            # Only include timeframes that actually fired on this tick
+                            fired_features = {
+                                tf: symbol_candles[sym][tf]
+                                for tf in fired_tfs if tf in symbol_candles[sym]
+                            }
+                            if not fired_features:
+                                continue
+
+                            sym_closes = closes_by_timestamp(symbol_candles, sym, tf_for_corr)
+                            corr_btc = 1.0 if sym == self._btc_sym else aligned_correlation(sym_closes, btc_closes)
+                            corr_eth = 1.0 if sym == self._eth_sym else aligned_correlation(sym_closes, eth_closes)
+                            market = self._market_map.get(sym)
+
+                            try:
+                                features_map[sym] = self._builder.build_all(
+                                    sym,
+                                    fired_features,
+                                    market=market,
+                                    correlation_btc=corr_btc,
+                                    correlation_eth=corr_eth,
+                                )
+                            except Exception as exc:
+                                logger.info("bt: skip sym=%s ts=%d — %s", sym, as_of, exc)
+
+                        if not features_map:
+                            if self._mode == StrategyType.PORTFOLIO and self._market_strategy:
+                                pass  # market strategies rebalance without features
+                            else:
+                                self._record_equity(as_of, terminal=as_of == terminal_tick)
+                                bar_count += 1
+                                continue
                     except Exception as exc:
-                        logger.exception("bt: pipeline failed at ts=%d: %s", as_of, exc)
+                        logger.info("bt: skip ts=%d — %s", as_of, exc)
+                        bar_count += 1
+                        continue
+
+                    if not self._pair_margin:
+                        self._check_drawdown(as_of, self._open_position_prices(as_of))
+
+                    # Post-only: заявки, размещённые на прошлых барах, получают шанс
+                    # исполниться на текущем — до того, как будет принято новое
+                    # решение. Без этого вызова они висят вечно, и стратегия с
+                    # entry_execution=post_only не совершает ни одной сделки.
+                    self._process_post_only(as_of)
+
+                    # Pipeline — skip entirely if halted (flag already set)
+                    if not self._emergency_halt_triggered:
+                        try:
+                            if self._mode == StrategyType.CANDIDATE:
+                                self._run_candidate_tick(features_map, as_of)
+                            else:
+                                self._run_portfolio_tick(features_map, symbol_candles, as_of)
+                        except Exception as exc:
+                            logger.exception("bt: pipeline failed at ts=%d: %s", as_of, exc)
 
                 if self._pair_margin:
                     self._check_pair_risk(as_of, intrabar=False)

@@ -15,6 +15,9 @@ from types import MappingProxyType
 from ..core.enums import Mode, OrderType, Side, TradeStatus
 from ..core.types import FeatureSet, Position
 
+PAIR_CASH_RESERVE = 0.05
+PAIR_LEG_WEIGHT = (1 - PAIR_CASH_RESERVE) / 2
+
 Scalar = str | int | float | bool | None
 
 
@@ -182,11 +185,14 @@ class PositionIntent:
     target_weight: float
     timeframe: str | None = None
     reference_price: float | None = None
+    market: str = "linear"
 
     def __post_init__(self) -> None:
         _symbol(self.symbol)
         if not isinstance(self.side, Side):
             raise ValueError("side must be a Side")
+        if self.market not in ("spot", "linear"):
+            raise ValueError("unsupported intent market")
         _finite(self.target_weight, "target_weight", positive=True)
         if self.timeframe is not None:
             _non_empty(self.timeframe, "timeframe")
@@ -200,6 +206,7 @@ class PositionIntent:
             "target_weight": self.target_weight,
             "timeframe": self.timeframe,
             "reference_price": self.reference_price,
+            **({"market": self.market} if self.market != "linear" else {}),
         }
 
     @classmethod
@@ -209,6 +216,7 @@ class PositionIntent:
             side=Side(_string_value(data, "side")),
             target_weight=data["target_weight"],  # type: ignore[arg-type]
             timeframe=data.get("timeframe"),  # type: ignore[arg-type]
+            market=str(data.get("market", "linear")),
             reference_price=data.get("reference_price"),  # type: ignore[arg-type]
         )
 
@@ -230,9 +238,9 @@ class PortfolioIntent:
         for intent in self.intents:
             if not isinstance(intent, PositionIntent):
                 raise ValueError("intents must contain PositionIntent instances")
-        keys = [(intent.symbol, intent.timeframe) for intent in self.intents]
+        keys = [(intent.symbol, intent.timeframe, intent.market) for intent in self.intents]
         if len(set(keys)) != len(keys):
-            raise ValueError("intents must be unique per symbol and timeframe")
+            raise ValueError("intents must be unique per symbol and timeframe within each market")
         if self.universe is not None:
             if not isinstance(self.universe, UniverseSnapshot):
                 raise ValueError("universe must be a UniverseSnapshot")

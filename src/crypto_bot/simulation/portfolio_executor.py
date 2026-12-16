@@ -28,6 +28,7 @@ from ..data.funding import HistoricalFundingSource
 from ..data.instruments import InstrumentCache
 from ..execution.costs import CompositeCostModel, ExecutionCostModel
 from ..portfolio import PositionIntent
+from ..portfolio.models import PAIR_CASH_RESERVE, PAIR_LEG_WEIGHT
 from ..simulation.executor import _resolve_tf_tp
 from ..simulation.fees import FeeSchedule
 from ..simulation.funding_accrual import PriceAt, credit_funding
@@ -41,7 +42,6 @@ logger = get_logger(__name__)
 # Non-VIP fees as verified on 2026-09-26, funding/basis registration §6 and Appendix B.
 PAIR_FEES = {"spot": FeeSchedule(), "linear": FeeSchedule(maker_fee_pct=0.02, taker_fee_pct=0.055)}
 PAIR_SLIPPAGE = 2 / 10_000
-PAIR_CASH_RESERVE = 0.05
 PAIR_FUNDING_COSTS = CompositeCostModel.bybit_perp_default()
 
 
@@ -208,7 +208,7 @@ class PortfolioExecutor:
         linear_rate = PAIR_FEES["linear"].taker_fee_pct / 100
         cash = self._tracker.quote_balance - equity * PAIR_CASH_RESERVE
         cost_per_coin = spot_entry / float(1 - spot_rate) + linear_entry * linear_rate
-        qty = cache.round_qty_down(symbol, min(equity * (1 - PAIR_CASH_RESERVE) / (2 * spot_entry), cash / cost_per_coin))
+        qty = cache.round_qty_down(symbol, min(equity * PAIR_LEG_WEIGHT / spot_entry, cash / cost_per_coin))
         if qty <= 0 or not cache.check_min_notional(symbol, qty, linear_entry, "linear"):
             return reject("pair: linear quantity below minimum or insufficient USDT reserve")
         step = Decimal(str(spot.qty_step))

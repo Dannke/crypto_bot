@@ -31,6 +31,7 @@ from ..portfolio import PortfolioRiskEngine, PortfolioRiskLimits
 from ..scoring.score_engine import ScoreEngine
 from ..scoring.weights import ScoringWeights
 from ..strategy.base import CandidateStrategy, PortfolioStrategy, StrategyContext
+from ..strategy.cash_and_carry import CASH_AND_CARRY_V0_STRATEGY_NAME, CashAndCarryStrategy
 from ..strategy.manager import StrategyManager
 from ..strategy.portfolio_strategies import (
     MEAN_REVERSION_V0_STRATEGY_NAME,
@@ -190,6 +191,11 @@ def build_strategy_registry() -> StrategyRegistry:
         MeanReversionStrategy,
         strategy_type=StrategyType.PORTFOLIO,
     )
+    registry.register(
+        CASH_AND_CARRY_V0_STRATEGY_NAME,
+        CashAndCarryStrategy,
+        strategy_type=StrategyType.PORTFOLIO,
+    )
     return registry
 
 
@@ -335,6 +341,12 @@ def build_portfolio_strategy(settings: Settings) -> PortfolioStrategy:
             top_fraction=1.0 - mr.long_percentile,
             short_fraction=mr.short_percentile,
         )
+    if name == CASH_AND_CARRY_V0_STRATEGY_NAME:
+        carry = settings.portfolio.cash_and_carry
+        return CashAndCarryStrategy(
+            ctx, [CashAndCarryStrategy.timeframe],
+            variant=carry.variant, rebalance_hours=carry.rebalance_hours,
+        )
     raise ConfigError(f"unsupported portfolio strategy {name!r}")
 
 
@@ -354,6 +366,8 @@ def resolve_rebalance_hours(settings: Settings) -> int:
         mean_reversion = getattr(portfolio, "mean_reversion", None)
         if mean_reversion is not None:
             return int(mean_reversion.rebalance_hours)
+    if getattr(portfolio, "strategy_name", None) == CASH_AND_CARRY_V0_STRATEGY_NAME:
+        return int(portfolio.cash_and_carry.rebalance_hours)
     csm = getattr(portfolio, "csm", None)
     return int(csm.rebalance_hours) if csm is not None else 24
 

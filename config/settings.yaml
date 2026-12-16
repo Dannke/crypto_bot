@@ -98,6 +98,12 @@ risk:
 portfolio:
   strategy_name: mean_reversion_v0
 
+  # Для парного прогона с К1 используется config/funding_basis.yaml.
+  cash_and_carry:
+    variant: V0
+    v0_g3_failed: false
+    rebalance_hours: 24
+
   # Сетка цикла 2: docs/research/mean-reversion/cycle-2/1-signal-definition.md, разделы 1 и 4.
   # Все значения выписаны явно, даже совпадающие с дефолтами схемы: дефолты
   # MeanReversionConfig до сих пор несут сетку v4.
@@ -141,6 +147,11 @@ portfolio:
 # уровня Settings; ключи в форме exposure_<режим> требует RegimeConfig._regime_sanity.
 regime:
   strategy_overrides:
+    cash_and_carry_v0:
+      exposure_trend_low_vol: 1.0
+      exposure_trend_high_vol: 1.0
+      exposure_range_low_vol: 1.0
+      exposure_range_high_vol: 1.0
     mean_reversion_v0:
       exposure_trend_low_vol: 1.0
       exposure_trend_high_vol: 1.0

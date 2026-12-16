@@ -175,6 +175,48 @@ spot   ETHUSDT: Spot Trading qty_step 1e-05 min_notional 5 launch none
 
 ---
 
+## Поправка 4 (2026-12-16, Task 7, до G2–G4) — конфигурация и допуск пары
+
+Причина — §4.5 задаёт правило выбора лимитов. Теперь у обеих ног есть рынок в целевой
+книге, и можно проверить её в общем риск-движке. Источники параметров — §§4.1–4.5 и 5
+этого документа, [снимок Task 4](data-g1.md) и конфиг К1 из `8f28f40`.
+
+В [settings.yaml](../../../../config/settings.yaml) добавлены блок `portfolio.cash_and_carry`
+и нейтральные множители для `cash_and_carry_v0`. Выбор стратегии по умолчанию сохранён для
+совместимости с MR. Активный профиль исследования — [funding_basis.yaml](../../../../config/funding_basis.yaml),
+где уже находится К1. Для воспроизведения нужен портфельный Backtester с отдельной БД
+прогона, часовыми рядами spot и linear, источником фандинга и снимком инструментов.
+
+- Начинаем с `variant: V0`, `v0_g3_failed: false`. Только после документированного провала
+  G3 у V0 в Task 8 допустима комбинация V1 и true. Флаг фиксирует результат внешнего гейта.
+  Решения в 01:00 UTC раз в 24 ч на 1h. V1 суммирует ставки за (t − 168 ч, t].
+- Множители trend/range × low/high равны 1.0, volatility sizing выключен.
+  Стоп счёта остаётся 15%. Значение X для группового стопа определит G2 на train.
+- На уровне **целевых** весов одна нога занимает (1 − r) / 2. Обе стороны имеют одинаковый
+  вес по споту, поэтому чистая целевая экспозиция равна нулю. Грубый лимит плеча равен
+  сумме весов, дополнительный буфер этого фильтра нулевой. Фактический контроль маржи
+  по К1, комиссии, базис и округление количества остаются в исполнителе и часовом контроле риска.
+- Глобальный и портфельный пределы охватывают все ноги. Действующий корреляционный
+  фильтр ограничивает число позиций на каждой стороне отдельно. При урезании веса
+  или исключении ноги целевая книга отклоняется целиком.
+
+Проверка загрузки профиля и допуска, из корня проекта с `PYTHONPATH=src`:
+
+```powershell
+python -c "from crypto_bot.config.settings import load_settings; from crypto_bot.pipeline.factory import build_portfolio_risk_engine; s=load_settings('config/funding_basis.yaml').settings; print(s.portfolio.cash_and_carry); print(s.portfolio.risk); print(s.risk.max_open_positions); print(build_portfolio_risk_engine(s).accepts_pair_book(s.universe.symbols,1704070800000,10000))"
+```
+
+```text
+variant='V0' v0_g3_failed=False rebalance_hours=24
+max_positions=4 max_position_weight=0.475 max_gross_exposure=1.9 max_net_exposure=0.0 max_leverage=1.9 maintenance_margin_buffer_pct=0.0 max_correlation=0.7 max_correlated_positions=2 enable_correlation_filter=True correlation_lookback_bars=168
+4
+True
+```
+
+[Тесты лимитов](../../../../tests/test_carry_limits.py) проверяют обе монеты порознь и вместе,
+включая уменьшение лимитов. [Синтетический прогон](../../../../tests/test_simulation/test_cash_and_carry.py)
+проверяет решения и исполнение. Экономика стратегии здесь не измерялась.
+
 ## 1. Зафиксированные решения
 
 | решение | значение | источник |
