@@ -10,7 +10,8 @@ that had no funding.
 Pinned exactly as in the production run (docs/research/mean-reversion/cycle-2/):
 
 - config: config/settings.yaml, checked first against the Config Snapshot of
-  3-preregistration.md (``check_config_snapshot.py --strict-unregistered``);
+  3-preregistration.md plus pinned, inactive pair settings introduced later
+  (``check_config_snapshot.py --strict-unregistered``);
 - candles: 1h from data/crypto_bot.db (spot, backlog item 10), window
   2024-01-01..2026-09-17, split 0.5 / validation 0.2, the registered command;
 - funding: none. The production windows read funding from their own empty
@@ -48,6 +49,9 @@ import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from crypto_bot.config.env import Config
 from crypto_bot.config.settings import load_settings
@@ -63,6 +67,11 @@ from crypto_bot.simulation.walk_forward import (
     fetch_all_candles,
     pin_candles,
 )
+
+if __package__:
+    from .check_config_snapshot import _extract_snapshot
+else:
+    from check_config_snapshot import _extract_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 CYCLE2 = ROOT / "docs" / "research" / "mean-reversion" / "cycle-2"
@@ -106,15 +115,57 @@ def utc_date_ms(value: str) -> int:
     return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() * 1000)
 
 
-def check_config_snapshot() -> bool:
-    result = subprocess.run(
-        [sys.executable, "scripts/check_config_snapshot.py", str(PREREGISTRATION.relative_to(ROOT)),
-         "--strict-unregistered"],
-        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+def _replay_config_snapshot() -> dict[str, Any]:
+    """Extend the historical snapshot with the pinned inactive pair settings."""
+    snapshot = _extract_snapshot(PREREGISTRATION)
+    overrides = snapshot["regime"]["strategy_overrides"]
+    additions = (
+        ("risk.group_stop_fraction", snapshot["risk"], None),
+        ("portfolio.cash_and_carry", snapshot["portfolio"], {
+            "variant": "V0",
+            "v0_g3_failed": False,
+            "rebalance_hours": 24,
+        }),
+        ("regime.strategy_overrides.cash_and_carry_v0", overrides, {
+            "exposure_trend_low_vol": 1.0,
+            "exposure_trend_high_vol": 1.0,
+            "exposure_range_low_vol": 1.0,
+            "exposure_range_high_vol": 1.0,
+        }),
     )
+    for path, section, value in additions:
+        key = path.rsplit(".", 1)[-1]
+        if key in section:
+            raise ValueError(f"MR replay extension overlaps the historical snapshot: {path}")
+        if section is overrides:
+            # Строгий проверяющий скрипт сравнивает словарь целиком через str().
+            snapshot["regime"]["strategy_overrides"] = {key: value, **overrides}
+        else:
+            section[key] = value
+    return snapshot
+
+
+def check_config_snapshot() -> bool:
+    try:
+        snapshot = _replay_config_snapshot()
+    except ValueError as exc:
+        print(f"config snapshot: FAIL ({exc})")
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="mr_cycle2_config_") as tmp_dir:
+        doc = Path(tmp_dir) / "config-snapshot.md"
+        yaml_text = yaml.safe_dump(snapshot, sort_keys=False, allow_unicode=True)
+        doc.write_text(f"## Config Snapshot\n\n```yaml\n{yaml_text}```\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "scripts/check_config_snapshot.py", str(doc),
+             "--config", str(CONFIG), "--strict-unregistered"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
     tail = [line for line in result.stdout.splitlines() if line.strip()][-3:]
     print(f"config snapshot: {' | '.join(tail)} (exit {result.returncode})")
+    if result.stderr.strip():
+        print(f"stderr: {result.stderr.strip()}")
     return result.returncode == 0
 
 

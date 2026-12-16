@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from math import fsum
+from decimal import Decimal, localcontext
 from typing import Literal
 
 from ..data.funding import FundingEvent
@@ -44,7 +44,19 @@ class CashAndCarryStrategy(PortfolioStrategy):
         if self.variant == "V0":
             return True
         window_start_ms = as_of_ms - self.funding_lookback_hours * HOUR_MS
-        rates = [e.funding_rate for e in events if window_start_ms < e.funding_time_ms <= as_of_ms]
+        rates = []
+        for event in events:
+            if window_start_ms < event.funding_time_ms <= as_of_ms:
+                rate = Decimal(str(event.funding_rate))
+                if not rate.is_finite():
+                    raise ValueError(f"non-finite funding rate at {event.funding_time_ms}: {event.funding_rate}")
+                rates.append(rate)
         if not rates:
             raise ValueError(f"missing settled funding in the 168h V1 window at {as_of_ms}")
-        return fsum(rates) >= 0
+
+        # Сохраняем все десятичные разряды ставки и возможный перенос при сложении.
+        highest = max(rate.adjusted() for rate in rates)
+        lowest = min(rate.as_tuple().exponent for rate in rates)
+        with localcontext() as context:
+            context.prec = highest - lowest + len(str(len(rates))) + 1
+            return sum(rates) >= 0

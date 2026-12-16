@@ -61,6 +61,25 @@ def test_registered_strategy_uses_fixed_utc_phase_and_funding_boundaries():
         strategy.should_hold(FIRST, [outdated, future])
 
 
+@pytest.mark.parametrize(("rates", "holds"), [
+    ([-0.0001, -0.0002, 0.0003], True),
+    ([-0.0001, -0.0002, 0.0002999999999999999], False),
+    ([-1e-40, -0.0001, -0.0002, 0.0003], False),
+])
+def test_v1_uses_exact_decimal_sign_for_settled_funding(rates, holds):
+    strategy = build_portfolio_strategy(settings_for("V1"))
+    events = [FundingEvent(SYMBOLS[0], FIRST - i * HOUR, rate, None) for i, rate in enumerate(rates)]
+    assert strategy.should_hold(FIRST, events) is holds
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf"), float("-inf")])
+def test_v1_rejects_non_finite_settled_funding(rate):
+    strategy = build_portfolio_strategy(settings_for("V1"))
+    settled = FundingEvent(SYMBOLS[0], FIRST, rate, None)
+    with pytest.raises(ValueError, match="non-finite funding rate"):
+        strategy.should_hold(FIRST, [settled])
+
+
 def make_replay(
     tmp_path, variant="V0", *, btc_events=None, stop_at=None, max_open_positions=4,
     portfolio_max_positions=4, missing_spot_at=None, with_snapshot=True,
