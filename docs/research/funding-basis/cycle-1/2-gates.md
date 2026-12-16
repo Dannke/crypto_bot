@@ -290,6 +290,7 @@ PASS G0–G4: V0
 В том же окружении на `4af1414`, без переменной включения отдельного теста MR.
 
 ```powershell
+$env:CRYPTO_BOT_REPRODUCE_MR_CYCLE2=$null
 git rev-parse HEAD
 python -c "import sys, numpy, pandas, crypto_bot; print(sys.executable, numpy.__version__, pandas.__version__, crypto_bot.__file__)"
 ruff check src/
