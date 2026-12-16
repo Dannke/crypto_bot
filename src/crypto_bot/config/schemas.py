@@ -208,7 +208,7 @@ class PortfolioRiskParams(StrictConfigModel):
     max_positions: int = Field(default=5, ge=1)
     max_position_weight: float = Field(default=0.5, gt=0.0, le=1.0)
     max_gross_exposure: float = Field(default=1.0, gt=0.0, le=3.0)
-    max_net_exposure: float = Field(default=1.0, gt=0.0, le=3.0)
+    max_net_exposure: float = Field(default=1.0, ge=0.0, le=3.0)
     max_leverage: float = Field(default=10.0, ge=1.0, le=100.0)
     maintenance_margin_buffer_pct: float = Field(default=0.1, ge=0.0, le=1.0)
 
@@ -410,6 +410,20 @@ class RegimeConfig(StrictConfigModel):
         return self
 
 
+class CashAndCarryConfig(StrictConfigModel):
+    """Cycle 1: the only permitted fallback follows a failed V0 cost gate."""
+
+    variant: Literal["V0", "V1"] = "V0"
+    v0_g3_failed: bool = Field(default=False, strict=True)
+    rebalance_hours: Literal[24] = 24
+
+    @model_validator(mode="after")
+    def _check_selection(self) -> CashAndCarryConfig:
+        if (self.variant == "V1") != self.v0_g3_failed:
+            raise ValueError("V1 requires failed V0 G3, otherwise use V0")
+        return self
+
+
 class PortfolioConfig(StrictConfigModel):
     """Portfolio decision layer: strategy name, risk limits, volatility sizing."""
 
@@ -417,6 +431,7 @@ class PortfolioConfig(StrictConfigModel):
     volatility_sizing: bool = False
     risk: PortfolioRiskParams = PortfolioRiskParams()
     csm: CsmConfig = CsmConfig()
+    cash_and_carry: CashAndCarryConfig = CashAndCarryConfig()
     mean_reversion: MeanReversionConfig = MeanReversionConfig()
 
     # R8: Rebalance scheduler persistence (persist next_rebalance_ts to SQLite)
@@ -478,6 +493,19 @@ class Settings(StrictConfigModel):
     storage: StorageConfig = StorageConfig()
     logging: LoggingConfig = LoggingConfig()
     universe: UniverseConfig = UniverseConfig()
+
+    @model_validator(mode="after")
+    def _carry_contract(self) -> Settings:
+        name = self.portfolio.strategy_name
+        if name == "cash_and_carry_v0":
+            if not self.risk.pair_margin:
+                raise ValueError("cash_and_carry_v0 requires pair_margin")
+            overrides = self.regime.strategy_overrides.get(name, {})
+            if len(overrides) != 4 or any(value != 1 for value in overrides.values()):
+                raise ValueError("carry requires four explicit neutral regime multipliers")
+            if self.portfolio.volatility_sizing:
+                raise ValueError("carry requires fixed sizing")
+        return self
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Settings:

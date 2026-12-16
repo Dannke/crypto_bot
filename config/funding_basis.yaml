@@ -1,6 +1,15 @@
 # Цикл funding/basis, разделы 4.4 и 5. Снимок Task 4 от 2026-12-10 11:36 UTC.
 # X задаётся в долях номинала после расчёта на train. Здесь включён только риск счёта.
+runtime:
+  strategy_type: portfolio
+universe:
+  symbols: [BTC/USDT, ETH/USDT]
+  auto_discover:
+    enabled: false
 risk:
+  max_open_positions: 4
+  enable_correlation_filter: true
+  max_correlated_positions: 2
   emergency_drawdown_pct: 15.0
   pair_margin:
     BTC/USDT:
@@ -9,3 +18,25 @@ risk:
     ETH/USDT:
       collateral_ratio: 0.98
       maintenance_margin: 0.0033
+
+portfolio:
+  strategy_name: cash_and_carry_v0
+  volatility_sizing: false
+  cash_and_carry:
+    variant: V0
+    v0_g3_failed: false
+    rebalance_hours: 24
+  risk:
+    max_positions: 4
+    max_position_weight: 0.475
+    max_gross_exposure: 1.9
+    max_net_exposure: 0.0
+    max_leverage: 1.9
+    maintenance_margin_buffer_pct: 0.0
+regime:
+  strategy_overrides:
+    cash_and_carry_v0:
+      exposure_trend_low_vol: 1.0
+      exposure_trend_high_vol: 1.0
+      exposure_range_low_vol: 1.0
+      exposure_range_high_vol: 1.0

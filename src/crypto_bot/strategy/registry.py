@@ -6,6 +6,7 @@ from typing import Any
 
 from ..core.enums import StrategyType
 from .base import CandidateStrategy, PortfolioStrategy
+from .cash_and_carry import CASH_AND_CARRY_V0_STRATEGY_NAME
 from .portfolio_strategies import MEAN_REVERSION_V0_STRATEGY_NAME
 
 RegisteredStrategy = type[CandidateStrategy] | type[PortfolioStrategy]
@@ -17,6 +18,7 @@ __all__ = [
     "StrategyRegistration",
     "RegisteredStrategy",
     "StrategyInstance",
+    "CASH_AND_CARRY_V0_STRATEGY_NAME",
     "MEAN_REVERSION_V0_STRATEGY_NAME",
 ]
 

@@ -131,3 +131,11 @@ def test_rejected_second_exit_keeps_the_pair_open(backtester):
     assert rows(bt._db, "SELECT COUNT(*) FROM trades") == [(2,)]
     assert all(leg.is_open for leg in bt._executor.tracker.positions)
     assert rows(bt._db, "SELECT accepted FROM decisions ORDER BY ts_ms") == [(1,), (0,)]
+
+
+def test_pair_needs_two_global_slots(backtester):
+    backtester._executor._settings.risk.max_open_positions = 1
+    assert not backtester.open_pair(SYMBOL, "1h", ENTER).handled
+    assert not backtester._executor.tracker.positions
+    backtester._executor._settings.risk.max_open_positions = 2
+    assert backtester.open_pair(SYMBOL, "1h", ENTER).handled

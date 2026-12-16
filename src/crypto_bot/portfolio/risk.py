@@ -13,12 +13,14 @@ re-checked against the same limits.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from math import isfinite
 from statistics import median
 
-from ..core.enums import PortfolioRejectReason, Side
+from ..core.enums import Mode, PortfolioRejectReason, Side
 from .models import (
+    PAIR_LEG_WEIGHT,
     CrossSectionalFeatureSnapshot,
     PortfolioIntent,
     PortfolioState,
@@ -109,6 +111,7 @@ class PositionRiskResult:
     accepted: bool
     timeframe: str | None = None
     reason: PortfolioRejectReason | None = None
+    market: str = "linear"
 
     def __post_init__(self) -> None:
         if not isinstance(self.side, Side):
@@ -152,6 +155,20 @@ class PortfolioRiskEngine:
     @property
     def limits(self) -> PortfolioRiskLimits:
         return self._limits
+
+    def accepts_pair_book(self, symbols: Iterable[str], as_of: int, equity: float) -> bool:
+        """Require the entire target book to survive, including both weights per pair."""
+        target = PortfolioIntent(
+            as_of_ms=as_of,
+            intents=tuple(
+                PositionIntent(symbol, side, PAIR_LEG_WEIGHT, "1h", market=market)
+                for symbol in symbols
+                for market, side in (("spot", Side.LONG), ("linear", Side.SHORT))
+            ),
+        )
+        state = PortfolioState(as_of, Mode.PAPER, equity, cash=0.0)
+        report = self.evaluate(target, state)
+        return report.accepted and report.adjusted_intent == target
 
     def evaluate(
         self,
@@ -211,6 +228,7 @@ class PortfolioRiskEngine:
                     requested_weight=candidate.target_weight,
                     granted_weight=candidate.target_weight,
                     accepted=True,
+                    market=candidate.market,
                     timeframe=candidate.timeframe,
                 )
             )
@@ -224,13 +242,13 @@ class PortfolioRiskEngine:
         )
 
         order = {
-            (candidate.symbol, candidate.timeframe): index
+            (candidate.symbol, candidate.timeframe, candidate.market): index
             for index, candidate in enumerate(intent.intents)
         }
         position_results = tuple(
             sorted(
                 results,
-                key=lambda r: order.get((r.symbol, r.timeframe), len(order)),
+                key=lambda r: order.get((r.symbol, r.timeframe, r.market), len(order)),
             )
         )
 
@@ -385,13 +403,13 @@ class PortfolioRiskEngine:
         scaled = self._apply_max_position_weight(scaled, results, reasons)
 
         # Track rejected positions due to margin
-        accepted_symbols = {(c.symbol, c.timeframe) for c in scaled}
+        accepted_symbols = {(c.symbol, c.timeframe, c.market) for c in scaled}
         for c in candidates:
-            if (c.symbol, c.timeframe) not in accepted_symbols:
+            if (c.symbol, c.timeframe, c.market) not in accepted_symbols:
                 # Already rejected by downstream checks, but record the margin reason
                 # if it wasn't already rejected for another reason
                 existing = next(
-                    (r for r in results if r.symbol == c.symbol and r.timeframe == c.timeframe and not r.accepted),
+                    (r for r in results if r.symbol == c.symbol and r.timeframe == c.timeframe and r.market == c.market and not r.accepted),
                     None,
                 )
                 if existing is None:
@@ -428,8 +446,8 @@ class PortfolioRiskEngine:
         if not self._limits.enable_correlation_filter or not candidates:
             return candidates
 
-        if features is None:
-            # Cannot compute correlation without features
+        # Для спот-хеджа известны обе стороны даже без матрицы признаков.
+        if features is None and not any(c.market == "spot" for c in candidates):
             return candidates
 
         accepted: list[PositionIntent] = []
@@ -545,6 +563,7 @@ class PortfolioRiskEngine:
                 requested_weight=candidate.target_weight,
                 granted_weight=0.0,
                 accepted=False,
+                market=candidate.market,
                 timeframe=candidate.timeframe,
                 reason=reason,
             )
@@ -557,9 +576,9 @@ class PortfolioRiskEngine:
         results: list[PositionRiskResult],
         reasons: list[PortfolioRejectReason],
     ) -> None:
-        rejected_keys = {(r.symbol, r.timeframe) for r in results if not r.accepted}
+        rejected_keys = {(r.symbol, r.timeframe, r.market) for r in results if not r.accepted}
         for intent in intents:
-            if (intent.symbol, intent.timeframe) not in rejected_keys:
+            if (intent.symbol, intent.timeframe, intent.market) not in rejected_keys:
                 self._reject(intent, PortfolioRejectReason.REJECT_MAX_NET_EXPOSURE, results, reasons)
 
 
@@ -570,4 +589,5 @@ def _with_weight(candidate: PositionIntent, weight: float) -> PositionIntent:
         target_weight=weight,
         timeframe=candidate.timeframe,
         reference_price=candidate.reference_price,
+        market=candidate.market,
     )
