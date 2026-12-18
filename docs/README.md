@@ -19,7 +19,7 @@
 | CSM, cross-sectional momentum | **REJECTED** — Test Sharpe −0.63 на 874 сделках | [`research/csm/closure.md`](research/csm/closure.md) |
 | Mean reversion, цикл 1 (регистрации v1–v4) | **INVALIDATED** — дефект статистики сигнала, гипотеза не тестировалась | [`research/mean-reversion/cycle-1/closure.md`](research/mean-reversion/cycle-1/closure.md) |
 | Mean reversion, цикл 2 | **REJECTED** — Sharpe(test) −0.1858, Sharpe(validation) −0.2337 | [`research/mean-reversion/cycle-2/4-closure.md`](research/mean-reversion/cycle-2/4-closure.md) |
-| Funding carry, цикл 1 — межсекционный carry по фандингу | **Task 1** — проверка учёта после утверждения Task 0 | [План](research/funding-carry/plan.md) · [Решения до данных](research/funding-carry/cycle-1/0-readiness.md) |
+| Funding carry, цикл 1 — межсекционный carry по фандингу | **Task 2** — G1 ожидает независимое расписание | [План](research/funding-carry/plan.md) · [Решения до данных](research/funding-carry/cycle-1/0-readiness.md) |
 | Funding/basis, цикл 1 — cash-and-carry на BTC и ETH | **REJECT** — V0 не прошёл C1, C2 и C4 | [Итог walk-forward](research/funding-basis/cycle-1/4-closure.md) |
 
 Test-сегмент 2025-11-24..2026-09-17 для mean reversion израсходован. Завершено исследование
@@ -33,7 +33,7 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 ### На чём остановились
 
 Утверждена [поправка 2 к Task 0](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md).
-Текущая задача — проверка учёта фандинга на синтетических данных. Предыдущий цикл funding/basis закрыт в PR #14.
+[Учёт на синтетике](research/funding-carry/cycle-1/1-accounting.md) проверен. Далее требуется расписание для G1. Предыдущий цикл funding/basis закрыт в PR #14.
 
 ### История funding/basis
 
@@ -75,7 +75,8 @@ docs/
     │   ├── plan.md                     ← план межсекционного carry
     │   └── cycle-1/
     │       ├── 0-readiness.md           ← ревизия перед возобновлением
-    │       └── 1-hypothesis-and-decision-rule.md ← Task 0 с утверждённой поправкой 2
+    │       ├── 1-hypothesis-and-decision-rule.md ← Task 0 с утверждённой поправкой 2
+    │       └── 1-accounting.md          ← Task 1, сверка учёта
     └── mean-reversion/
         ├── plan.md                    ← план шага MR: задачи, шаблон decision rule, риски
         ├── cycle-1/

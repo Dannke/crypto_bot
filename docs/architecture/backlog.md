@@ -57,12 +57,7 @@
    [разделе 0.2](../research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md#02-не-переиспользуется-без-изменений--вопреки-брифу)
    документа `funding-carry/cycle-1/1-hypothesis-and-decision-rule.md`.
 
-4. **Пустая сводка при отсутствии закрытий.** В [Task 10](../research/funding-basis/cycle-1/4-closure.md)
-   открытые позиции меняли капитал, но `PnLTracker.get_summary` вернул нули. Проверять сводку
-   на книге без закрытий и отдельно на пустой книге. Число закрытий и доходность счёта
-   должны выводиться независимо.
-
-   **`PnLSummary.sharpe_ratio` — не тот ряд и не те единицы.** `PnLTracker.close_position`
+4. **`PnLSummary.sharpe_ratio` — не тот ряд и не те единицы.** `PnLTracker.close_position`
    дописывает в `equity_history` запись с настенным временем и эквити без нереализованного PnL
    остальных позиций; эквити пишется на каждом тике (часовые доходности), а множитель —
    дневной `sqrt(365)`. Знак не искажается, величина — примерно годовой Sharpe, делённый на

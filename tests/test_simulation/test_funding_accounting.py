@@ -558,3 +558,41 @@ def test_account_marks_start_at_initial_capital_and_ignore_close_records(tmp_pat
         assert summary.account_max_drawdown_pct == pytest.approx(10)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("side, sign", [(Side.LONG, 1), (Side.SHORT, -1)])
+@pytest.mark.parametrize("exit_kind", ["rebalance", "emergency_drawdown", "terminal"])
+def test_carry_execution_costs_match_terminal_mark(tmp_path, monkeypatch, side, sign, exit_kind):
+    """Match the registered cost equation against actual fills and terminal valuation."""
+    symbol = "BTC/USDT"
+    end = T0 + 8 * HOUR
+    bt = _backtester(tmp_path, {symbol: _rising(8)}, T0, end, funding_source=_events(symbol, {end: 0.001}))
+    ex = bt._executor
+    monkeypatch.setattr(ex, "_costs", CompositeCostModel.funding_carry_linear())
+    try:
+        pos = _open(ex, symbol, side, 0.25, 100, T0 + HOUR)
+        entry = 100 * (1 + sign * 0.0002)
+        exit_price = 107 * (1 - sign * 0.0002)
+        q = 2500 / entry
+        assert pos.entry_price == pytest.approx(entry)
+        assert pos.size == pytest.approx(q)
+        assert pos.entry_fee_abs == pytest.approx(2500 * 0.00055, abs=1e-10)
+        bt._accrue_funding(end)
+        carry = -sign * q * 107 * 0.001
+        assert _payments(bt._db) == [(end, pytest.approx(-carry))]
+        expected = sign * q * (exit_price - entry) - q * (entry + exit_price) * 0.00055 + carry
+        assert bt._mark_to_market_equity(end, terminal=True) == pytest.approx(10000 + expected, abs=1e-9)
+        if exit_kind == "rebalance":
+            ex.close_position_for_symbol(symbol, "1h", exit_price=107, closed_at_ms=end)
+        elif exit_kind == "emergency_drawdown":
+            ex.close_all_positions(exit_kind, {symbol: {"1h": 107}}, closed_at_ms=end)
+        bt._record_equity(end, terminal=True)
+        assert ex.tracker.get_summary().account_pnl_abs == pytest.approx(expected, abs=1e-9)
+        row = bt._db.conn.execute("SELECT exit_price, closed_at_ms FROM positions").fetchone()
+        if exit_kind == "terminal":
+            assert pos.is_open and tuple(row) == (None, None)
+        else:
+            assert pos.is_closed and tuple(row) == (pytest.approx(exit_price), end)
+            assert pos.pnl_abs == pytest.approx(expected, abs=1e-9)
+    finally:
+        bt._db.close()

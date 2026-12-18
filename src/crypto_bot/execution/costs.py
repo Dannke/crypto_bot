@@ -105,6 +105,7 @@ class SimpleFeeModel(ExecutionCostModel):
         maker_fee_pct: float = 0.1,
         taker_fee_pct: float = 0.1,
         discount: float = 0.0,
+        *, round_fee: bool = True,
     ) -> None:
         _finite(maker_fee_pct, "maker_fee_pct", non_negative=True)
         _finite(taker_fee_pct, "taker_fee_pct", non_negative=True)
@@ -114,6 +115,7 @@ class SimpleFeeModel(ExecutionCostModel):
         self._maker_fee_pct = maker_fee_pct
         self._taker_fee_pct = taker_fee_pct
         self._discount = discount
+        self._round_fee = round_fee
 
     @classmethod
     def from_fee_calculator(cls, calculator) -> SimpleFeeModel:
@@ -144,7 +146,9 @@ class SimpleFeeModel(ExecutionCostModel):
         notional = amount * price
         base_fee_pct = self._maker_fee_pct if is_maker else self._taker_fee_pct
         fee_pct = round(base_fee_pct * (1 - self._discount), 4)
-        fee_abs = round(notional * (fee_pct / 100.0), 8)
+        fee_abs = notional * (fee_pct / 100.0)
+        if self._round_fee:
+            fee_abs = round(fee_abs, 8)
         return CostResult(
             fee_pct=fee_pct,
             fee_abs=fee_abs,
@@ -164,7 +168,14 @@ class SimpleSlippageModel(ExecutionCostModel):
     the trade direction.
     """
 
-    def __init__(self, half_spread_factor: float = _LEGACY_SLIPPAGE_FACTOR) -> None:
+    def __init__(
+        self, half_spread_factor: float = _LEGACY_SLIPPAGE_FACTOR, *, fixed_taker_bps: float | None = None,
+    ) -> None:
+        if fixed_taker_bps is not None:
+            _finite(fixed_taker_bps, "fixed_taker_bps", non_negative=True)
+            if fixed_taker_bps >= 10_000:
+                raise ValueError("fixed_taker_bps must be below 10000")
+        self._fixed_taker_bps = fixed_taker_bps
         _finite(half_spread_factor, "half_spread_factor", non_negative=True)
         if half_spread_factor > 1.0:
             raise ValueError("half_spread_factor must not exceed 1.0")
@@ -186,6 +197,8 @@ class SimpleSlippageModel(ExecutionCostModel):
             raise ValueError("side must be a Side")
 
         slippage_pct = spread_pct * 0.5 * self._half_spread_factor
+        if not is_maker and self._fixed_taker_bps is not None:
+            slippage_pct = self._fixed_taker_bps / 100
         direction = 1.0 if side == Side.LONG else -1.0
         adjusted_price = price * (1.0 + direction * slippage_pct / 100.0)
         notional = amount * price
@@ -235,6 +248,15 @@ class CompositeCostModel(ExecutionCostModel):
         return cls(
             fee_model=SimpleFeeModel(),
             slippage_model=SimpleSlippageModel(),
+            funding_model=FundingCostModel(),
+        )
+
+    @classmethod
+    def funding_carry_linear(cls) -> CompositeCostModel:
+        """Task 0 linear market fills, with fees on the slipped notional."""
+        return cls(
+            fee_model=SimpleFeeModel(taker_fee_pct=0.055, round_fee=False),
+            slippage_model=SimpleSlippageModel(fixed_taker_bps=2),
             funding_model=FundingCostModel(),
         )
 
