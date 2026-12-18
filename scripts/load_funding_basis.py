@@ -98,11 +98,15 @@ def audit_candles(symbol: str, market: str, candles: list[Candle], start: int, e
 
 async def fetch_candles(
     session: aiohttp.ClientSession, symbol: str, market: str, start: int, end: int,
+    *, verify_overlap: bool = False,
 ) -> list[Candle]:
     api_symbol = symbol.replace("/", "")
     candles: list[Candle] = []
-    for left in range(start, end, KLINE_LIMIT * HOUR):
-        right = min(left + KLINE_LIMIT * HOUR, end)
+    previous = None
+    stride = (KLINE_LIMIT - int(verify_overlap)) * HOUR
+    for cursor in range(start, end, stride):
+        left = cursor - HOUR if verify_overlap and cursor != start else cursor
+        right = min(cursor + stride, end)
         result = await get_result(
             session, "/v5/market/kline", category=market, symbol=api_symbol,
             interval="60", start=left, end=right - 1, limit=KLINE_LIMIT,
@@ -114,6 +118,23 @@ async def fetch_candles(
             or not isinstance(rows, list)
         ):
             raise DataFeedError(f"{symbol} {market}: unexpected kline series")
+        if verify_overlap:
+            if len(rows) != (right - left) // HOUR or not all(
+                isinstance(row, list) and row and isinstance(row[0], str)
+                and row[0].isascii() and row[0].isdigit() and len(row[0]) <= 16 for row in rows
+            ):
+                raise DataFeedError(f"{symbol}: invalid or incomplete candle page at {left}")
+            times = [int(row[0]) for row in rows]
+            grid = list(range(left, right, HOUR))
+            if times == grid[::-1]:
+                rows = rows[::-1]
+            elif times != grid:
+                raise DataFeedError(f"{symbol}: unexpected candle grid or order at {left}")
+            if previous is not None:
+                if rows[0] != previous:
+                    raise DataFeedError(f"{symbol}: conflicting candle overlap at {left}")
+                rows = rows[1:]
+            previous = rows[-1]
         for row in rows:
             try:
                 ts, op, hi, lo, cl, vol, *_ = row

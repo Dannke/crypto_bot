@@ -33,7 +33,7 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 ### На чём остановились
 
 Утверждена [поправка 2 к Task 0](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md).
-[Учёт на синтетике](research/funding-carry/cycle-1/1-accounting.md) проверен. Далее требуется расписание для G1. Предыдущий цикл funding/basis закрыт в PR #14.
+[Учёт на синтетике](research/funding-carry/cycle-1/1-accounting.md) проверен. Для [G1](research/funding-carry/cycle-1/data-g1.md) требуется архив расписаний. Предыдущий цикл funding/basis закрыт в PR #14.
 
 ### История funding/basis
 
@@ -76,7 +76,8 @@ docs/
     │   └── cycle-1/
     │       ├── 0-readiness.md           ← ревизия перед возобновлением
     │       ├── 1-hypothesis-and-decision-rule.md ← Task 0 с утверждённой поправкой 2
-    │       └── 1-accounting.md          ← Task 1, сверка учёта
+    │       ├── 1-accounting.md          ← Task 1, сверка учёта
+    │       └── data-g1.md               ← Task 2, статус источников
     └── mean-reversion/
         ├── plan.md                    ← план шага MR: задачи, шаблон decision rule, риски
         ├── cycle-1/

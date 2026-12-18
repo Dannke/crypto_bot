@@ -10,8 +10,10 @@ Provides:
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 from ..config.env import Config
@@ -29,6 +31,17 @@ class FundingEvent:
     funding_time_ms: int      # actual settlement timestamp from exchange
     funding_rate: float       # signed decimal, e.g. 0.0001 = 0.01%
     mark_price: float | None  # mark price at settlement if available
+
+
+def rate_units(value: str) -> int:
+    """Parse the original exchange string exactly, without decimal-context rounding."""
+    if not isinstance(value, str) or not re.fullmatch(r"-?[0-9]{1,16}(?:\.[0-9]{1,64})?(?:[eE][+-]?[0-9]{1,3})?", value):
+        raise DataFeedError("invalid decimal funding rate")
+    numerator, denominator = Decimal(value).as_integer_ratio()
+    units, remainder = divmod(numerator * 100_000_000, denominator)
+    if remainder or abs(units) > 2**53 or Decimal(str(units / 100_000_000)) != Decimal(value):
+        raise DataFeedError("funding rate cannot round-trip at 1e-8 resolution")
+    return units
 
 
 class BybitFundingClient:
