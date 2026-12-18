@@ -94,6 +94,19 @@ class PnLSummary:
     closed_by_other: int = 0
     pnl_from_sl: float = 0.0
     pnl_from_tp: float = 0.0
+    open_positions: int = 0
+    equity_ticks: int = 0
+    account_pnl_abs: float | None = None
+    account_pnl_pct: float | None = None
+    account_max_drawdown_pct: float | None = None
+
+    def account_report(self) -> str:
+        """Describe only observed marks, independently of trade closures."""
+        prefix = f"open={self.open_positions}, ticks={self.equity_ticks}"
+        if self.account_pnl_pct is None or self.account_max_drawdown_pct is None:
+            return f"{prefix}, account PnL=N/A, MaxDD=N/A"
+        return (f"{prefix}, account PnL={self.account_pnl_pct:+.4f}%, "
+                f"MaxDD={self.account_max_drawdown_pct:.4f}%")
 
 
 @dataclass(slots=True)
@@ -107,6 +120,10 @@ class PnLTracker:
     daily_peak_equity: float = 10000.0
     equity_history: list[tuple[datetime, float]] = field(default_factory=list)
     _last_reset_day: date | None = None
+    _mark_count: int = 0
+    _last_mark: float | None = None
+    _mark_peak: float | None = None
+    _mark_drawdown: float = 0.0
 
     def add_position(self, position: PaperPosition) -> None:
         """Add a position to the tracker."""
@@ -192,8 +209,8 @@ class PnLTracker:
         """Calculate P&L summary statistics."""
         closed_positions = [p for p in self.positions if p.is_closed]
 
-        if not closed_positions:
-            return PnLSummary()
+        # Исторические total_pnl_* описывают закрытые сделки. Счёт оцениваем по тикам.
+        delta = self._last_mark - self.initial_equity if self._last_mark is not None else None
 
         total_trades = len(closed_positions)
         winning_trades = sum(1 for p in closed_positions if (p.pnl_pct or 0) > 0)
@@ -221,7 +238,7 @@ class PnLTracker:
 
         # Calculate max drawdown from equity curve with running peak
         max_drawdown_pct = 0.0
-        if len(self.equity_history) > 1:
+        if closed_positions and len(self.equity_history) > 1:
             peak = self.equity_history[0][1]
             for _, equity in self.equity_history:
                 if equity > peak:
@@ -233,9 +250,16 @@ class PnLTracker:
         max_profit_pct = (self.peak_equity - self.initial_equity) / self.initial_equity * 100.0
 
         # Sharpe from per-record equity returns; see sharpe_from_returns for units.
-        sharpe_ratio = sharpe_from_returns(equity_returns([e for _, e in self.equity_history]))
+        sharpe_ratio = (
+            sharpe_from_returns(equity_returns([e for _, e in self.equity_history])) if closed_positions else 0.0
+        )
 
         return PnLSummary(
+            open_positions=sum(p.is_open for p in self.positions),
+            equity_ticks=self._mark_count,
+            account_pnl_abs=delta,
+            account_pnl_pct=100 * delta / self.initial_equity if delta is not None else None,
+            account_max_drawdown_pct=self._mark_drawdown if self._mark_count else None,
             total_trades=total_trades,
             winning_trades=winning_trades,
             losing_trades=losing_trades,
@@ -284,6 +308,13 @@ class PnLTracker:
         return self.current_equity + self.unrealized_pnl(current_prices)
 
     def record_equity(self, timestamp: datetime, equity: float) -> None:
+        # Записи close_position по системному времени сюда не попадают.
+        if not math.isfinite(equity) or not math.isfinite(self.initial_equity) or self.initial_equity <= 0:
+            raise ValueError("invalid equity mark or starting capital")
+        self._mark_count += 1
+        self._last_mark = equity
+        self._mark_peak = max(self._mark_peak or self.initial_equity, equity)
+        self._mark_drawdown = max(self._mark_drawdown, 100 * (self._mark_peak - equity) / self._mark_peak)
         self.equity_history.append((timestamp, equity))
         self.current_equity = equity
         if equity > self.peak_equity:

@@ -515,9 +515,13 @@ def test_terminal_equity_without_closed_trades(tmp_path, monkeypatch) -> None:
     ex = bt._executor
     monkeypatch.setattr(ex, "_costs", CompositeCostModel.bybit_perp_default())
     try:
+        assert ex.tracker.get_summary().account_pnl_abs is None
+        assert "N/A" in ex.tracker.get_summary().account_report()
         assert not ex.tracker.equity_history
         bt._record_equity(T0 + HOUR)
         assert not ex.tracker.positions
+        flat = ex.tracker.get_summary()
+        assert (flat.account_pnl_abs, flat.open_positions, flat.equity_ticks) == (0, 0, 1)
         position = _open(ex, symbol, Side.LONG, 0.1, 101, T0 + 2 * HOUR)
         for hour in range(2, 9):
             tick = T0 + hour * HOUR
@@ -527,5 +531,30 @@ def test_terminal_equity_without_closed_trades(tmp_path, monkeypatch) -> None:
         assert ex.tracker.get_summary().total_trades == 0
         delta = position.size * (107 - 101 + 107 * 0.0002 - (101 + 107) * 0.001)
         assert ex.tracker.equity_history[-1][1] == pytest.approx(10000 + delta)
+        summary = ex.tracker.get_summary()
+        assert (summary.equity_ticks, summary.open_positions) == (8, 1)
+        assert summary.account_pnl_abs == pytest.approx(delta)
+        assert summary.account_pnl_pct == pytest.approx(delta / 100)
+        assert summary.account_max_drawdown_pct == pytest.approx(0.01)
     finally:
         bt._db.close()
+
+
+def test_account_marks_start_at_initial_capital_and_ignore_close_records(tmp_path):
+    ex, db = _executor(tmp_path)
+    try:
+        tracker = ex.tracker
+        now = datetime.fromtimestamp(T0 / 1000, tz=UTC)
+        tracker.record_equity(now, 9500)
+        assert tracker.get_summary().account_max_drawdown_pct == pytest.approx(5)
+        _open(ex, "BTC/USDT", Side.LONG, 0.1, 100, T0)
+        ex.close_position_for_symbol("BTC/USDT", "1h", exit_price=50, closed_at_ms=T0 + HOUR)
+        tracker.record_equity(datetime.fromtimestamp((T0 + HOUR) / 1000, tz=UTC), 11000)
+        tracker.record_equity(datetime.fromtimestamp((T0 + 2 * HOUR) / 1000, tz=UTC), 9900)
+        summary = tracker.get_summary()
+        assert summary.equity_ticks == 3
+        assert summary.total_trades == 1
+        assert summary.account_pnl_abs == -100
+        assert summary.account_max_drawdown_pct == pytest.approx(10)
+    finally:
+        db.close()

@@ -110,13 +110,14 @@ class WalkForwardResult:
 
     def print(self) -> None:
         """Print a formatted summary."""
-        if self.split_type == "3-way" and self.validation is not None:
-            print(f"  Train:      {self.train.total_trades} trades, PnL={self.train.total_pnl_pct:.2f}%, Sharpe={self.train.sharpe_ratio:.2f}, WinRate={self.train.win_rate:.1%}, MaxDD={self.train.max_drawdown_pct:.2f}%")
-            print(f"  Validation: {self.validation.total_trades} trades, PnL={self.validation.total_pnl_pct:.2f}%, Sharpe={self.validation.sharpe_ratio:.2f}, WinRate={self.validation.win_rate:.1%}, MaxDD={self.validation.max_drawdown_pct:.2f}%")
-            print(f"  Test:       {self.test.total_trades} trades, PnL={self.test.total_pnl_pct:.2f}%, Sharpe={self.test.sharpe_ratio:.2f}, WinRate={self.test.win_rate:.1%}, MaxDD={self.test.max_drawdown_pct:.2f}%")
-        else:
-            print(f"  Train:  {self.train.total_trades} trades, PnL={self.train.total_pnl_pct:.2f}%, Sharpe={self.train.sharpe_ratio:.2f}, WinRate={self.train.win_rate:.1%}, MaxDD={self.train.max_drawdown_pct:.2f}%")
-            print(f"  Test:   {self.test.total_trades} trades, PnL={self.test.total_pnl_pct:.2f}%, Sharpe={self.test.sharpe_ratio:.2f}, WinRate={self.test.win_rate:.1%}, MaxDD={self.test.max_drawdown_pct:.2f}%")
+        for name, summary in (("Train", self.train), ("Validation", self.validation), ("Test", self.test)):
+            if summary is None:
+                continue
+            closed = f"{summary.total_trades} trades"
+            if summary.total_trades:
+                closed += (f", closed PnL={summary.total_pnl_pct:.2f}%, WinRate={summary.win_rate:.1%}, "
+                           f"legacy Sharpe={summary.sharpe_ratio:.2f}")
+            print(f"  {name}: {closed}, {summary.account_report()}")
         print(f"  Hint:   {self._overfit_hint()}")
 
 
