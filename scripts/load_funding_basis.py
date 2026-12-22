@@ -176,21 +176,27 @@ def audit_funding(symbol: str, events: list[FundingEvent], start: int, end: int)
         raise DataFeedError(f"{symbol}: funding coverage check failed")
 
 
+async def get_funding_page(session, symbol: str, left: int, right: int) -> list:
+    """Fetch a bounded, inclusive range and reject possible truncation."""
+    limit = BybitFundingClient.MAX_RECORDS_PER_CALL
+    result = await get_result(
+        session, BybitFundingClient.ENDPOINT, category="linear", symbol=symbol.replace("/", ""),
+        startTime=left, endTime=right, limit=limit,
+    )
+    rows = result.get("list")
+    if result.get("category") != "linear" or not isinstance(rows, list) or len(rows) >= limit:
+        raise DataFeedError(f"{symbol}: invalid or truncated funding page at {left}")
+    return rows
+
+
 async def fetch_funding(
     session: aiohttp.ClientSession, symbol: str, start: int, end: int,
 ) -> list[FundingEvent]:
     api_symbol = symbol.replace("/", "")
     events: list[FundingEvent] = []
-    limit = BybitFundingClient.MAX_RECORDS_PER_CALL
     for left in range(start, end, FUNDING_WINDOW):
         right = min(left + FUNDING_WINDOW, end)
-        result = await get_result(
-            session, BybitFundingClient.ENDPOINT, category="linear", symbol=api_symbol,
-            startTime=left, endTime=right - 1, limit=limit,
-        )
-        rows = result.get("list")
-        if result.get("category") != "linear" or not isinstance(rows, list) or len(rows) >= limit:
-            raise DataFeedError(f"{symbol}: invalid or truncated funding page")
+        rows = await get_funding_page(session, symbol, left, right - 1)
         for row in rows:
             try:
                 ts = int(row["fundingRateTimestamp"])

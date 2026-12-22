@@ -29,8 +29,8 @@ def spearman(past: Mapping[str, int], future: Mapping[str, int]) -> float | None
     if past.keys() != future.keys() or not past:
         raise ValueError("mismatched or empty cross section")
     x, y = _centered_ranks(past), _centered_ranks(future)
-    norm = math.sqrt(sum(a*a for a in x) * sum(b*b for b in y))
-    return sum(a*b for a, b in zip(x, y, strict=True)) / norm if norm else None
+    norm = math.sqrt(sum(a * a for a in x) * sum(b * b for b in y))
+    return sum(a * b for a, b in zip(x, y, strict=True)) / norm if norm else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +50,11 @@ class TrainDiagnostic:
 
 
 def diagnose_train(
-    source: HistoricalFundingSource, schedule: Mapping[str, set[int]],
-    symbols: Sequence[str], start: int, end: int,
+    source: HistoricalFundingSource,
+    schedule: Mapping[str, set[int]],
+    symbols: Sequence[str],
+    start: int,
+    end: int,
 ) -> list[TrainDiagnostic]:
     """Count ties on every train decision, IC only where the full next day fits."""
     if start % DAY or end % DAY or end <= start:
@@ -76,57 +79,104 @@ def diagnose_train(
             else:
                 correlations.append(ic)
         n = len(correlations)
-        reports.append(TrainDiagnostic(
-            hours, len(decisions), flat, expanded, excluded, n,
-            math.fsum(correlations) / n if n else None,
-            sum(x > 0 for x in correlations) / n if n else None,
-        ))
+        reports.append(
+            TrainDiagnostic(
+                hours,
+                len(decisions),
+                flat,
+                expanded,
+                excluded,
+                n,
+                math.fsum(correlations) / n if n else None,
+                sum(x > 0 for x in correlations) / n if n else None,
+            )
+        )
     return reports
 
 
-def from_archive(db_path: Path, db_hash: str, schedule_path: Path, schedule_hash: str) -> list[TrainDiagnostic]:
-    """Only read the warmup and train funding from a sealed G1 database."""
-    if any(Path(str(db_path) + suffix).exists() for suffix in ("-wal", "-journal")):
+def from_archive(
+    db_path: Path,
+    db_hash: str,
+    manifest_path: Path,
+    manifest_hash: str,
+    evidence_path: Path,
+) -> list[TrainDiagnostic]:
+    """Verify admission and read funding rates only for warmup and train."""
+    if any(Path(str(db_path) + suffix).exists() for suffix in ("-wal", "-journal", "-shm")):
         raise DataFeedError("unexpected SQLite sidecar")
     with db_path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != db_hash:
             raise DataFeedError("database SHA-256 mismatch")
     symbols = loader.candidates()
-    schedule = loader.read_schedule(schedule_path, schedule_hash, symbols)
-    start, end = loader.base.TRAIN_START, loader.base.TRAIN_END
-    with closing(Database(db_path, read_only=True)) as db:
-        meta = dict(db.conn.execute("SELECT key, value FROM schema_meta"))
+    manifest = loader.read_manifest(manifest_path, manifest_hash, symbols)
+    start, end = loader.research_windows()["train"]
+    with closing(Database(db_path, read_only=True)) as db, db.transaction() as conn:
+        conn.execute("BEGIN")
+        meta = dict(conn.execute("SELECT key, value FROM schema_meta"))
         required = {
-            "schedule_sha256": schedule_hash, "instrument_sha256": loader.base.SNAPSHOT_SHA256,
-            "market": "linear", "rate_unit": "1e-8", "symbols": json.dumps(symbols),
+            "manifest_sha256": manifest_hash,
+            "manifest_version": str(loader.MANIFEST_VERSION),
+            "instrument_sha256": loader.base.SNAPSHOT_SHA256,
+            "market": "linear",
+            "rate_unit": "1e-8",
+            "symbols": json.dumps(symbols),
             "origin": loader.MAINNET_URL,
         }
         if any(meta.get(f"funding_carry_{key}") != val for key, val in required.items()):
             raise DataFeedError("G1 metadata mismatch")
+        observations = loader.read_evidence(evidence_path, manifest["evidence_sha256"], symbols)
+        schedule = {symbol: [] for symbol in symbols}
+        for symbol, ts in conn.execute(
+            "SELECT symbol, funding_time_ms FROM funding_rates ORDER BY symbol, funding_time_ms"
+        ):
+            if symbol not in schedule:
+                raise DataFeedError("G1 database universe mismatch")
+            schedule[symbol].append(ts)
+        settled = {}
+        for symbol, times in schedule.items():
+            report = manifest["reports"][symbol]
+            if not isinstance(report, dict) or report.get("observed_ms") != times:
+                raise DataFeedError(f"{symbol}: G1 timestamp inventory mismatch")
+            settled[symbol] = [report.get("left_ms"), *times, report.get("right_ms")]
+        if (
+            loader.audit_b3(symbols, settled, observations, loader.START, loader.research_windows())
+            != manifest["reports"]
+        ):
+            raise DataFeedError("G1 evidence and manifest reports disagree")
+
         source = HistoricalFundingSource(FundingRepository(db))
-        for symbol in symbols:
-            source.load_from_repo(symbol, start - 168 * HOUR + 1, end)
+        expected = {}
+        for symbol, times in schedule.items():
+            expected[symbol] = {ts for ts in times if loader.START < ts <= end}
+            source.load_from_repo(symbol, loader.START + 1, end)
             actual = [e.funding_time_ms for e in source.events_up_to(end, symbol)]
-            if actual != sorted(ts for ts in schedule[symbol] if start - 168 * HOUR < ts <= end):
+            if actual != sorted(expected[symbol]):
                 raise DataFeedError(f"{symbol}: incomplete train schedule")
-    return diagnose_train(source, schedule, symbols, start, end)
+    return diagnose_train(source, expected, symbols, start, end)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db-sha256", required=True)
-    parser.add_argument("--schedule", type=Path, default=loader.SCHEDULE)
-    parser.add_argument("--schedule-sha256", required=True)
+    parser.add_argument("--db", type=Path, default=loader.OUTPUT)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     try:
-        reports = from_archive(loader.OUTPUT, args.db_sha256, args.schedule, args.schedule_sha256)
+        manifest_path = args.manifest or args.db.with_suffix(".b3.json")
+        reports = from_archive(
+            args.db, args.db_sha256, manifest_path, args.manifest_sha256, args.evidence
+        )
     except (OSError, sqlite3.Error, ValueError, DataFeedError, StorageError) as exc:
         print(f"G2 BLOCKED: {exc}")
         return 1
     for r in reports:
-        print(f"train 1h L={r.hours}h decisions={r.decisions} flat={r.flat/r.decisions:.6%} "
-              f"expanded={r.expanded/r.decisions:.6%} usable={r.usable} constant={r.excluded_constant} "
-              f"IC={r.mean_ic} positive_fraction={r.positive_fraction} passes_g2={r.passes_g2}")
+        print(
+            f"train 1h L={r.hours}h decisions={r.decisions} flat={r.flat / r.decisions:.6%} "
+            f"expanded={r.expanded / r.decisions:.6%} usable={r.usable} constant={r.excluded_constant} "
+            f"IC={r.mean_ic} positive_fraction={r.positive_fraction} passes_g2={r.passes_g2}"
+        )
     return 0
 
 

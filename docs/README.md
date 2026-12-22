@@ -19,7 +19,7 @@
 | CSM, cross-sectional momentum | **REJECTED** — Test Sharpe −0.63 на 874 сделках | [`research/csm/closure.md`](research/csm/closure.md) |
 | Mean reversion, цикл 1 (регистрации v1–v4) | **INVALIDATED** — дефект статистики сигнала, гипотеза не тестировалась | [`research/mean-reversion/cycle-1/closure.md`](research/mean-reversion/cycle-1/closure.md) |
 | Mean reversion, цикл 2 | **REJECTED** — Sharpe(test) −0.1858, Sharpe(validation) −0.2337 | [`research/mean-reversion/cycle-2/4-closure.md`](research/mean-reversion/cycle-2/4-closure.md) |
-| Funding carry, цикл 1 — межсекционный carry по фандингу | **Task 2.1** — проверка источников для B3 | [План](research/funding-carry/plan.md) · [Решения до данных](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md) |
+| Funding carry, цикл 1 — межсекционный carry по фандингу | **Task 2.3** — сбор данных и проверка G1 | [План](research/funding-carry/plan.md) · [Решения до данных](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md) |
 | Funding/basis, цикл 1 — cash-and-carry на BTC и ETH | **REJECT** — V0 не прошёл C1, C2 и C4 | [Итог walk-forward](research/funding-basis/cycle-1/4-closure.md) |
 
 Test-сегмент 2025-11-24..2026-09-17 для mean reversion израсходован. Завершено исследование
@@ -33,7 +33,7 @@ funding/basis, приоритет №4 из [`research/mean-reversion/plan.md`](
 ### На чём остановились
 
 Действует [поправка 3 к Task 0](research/funding-carry/cycle-1/1-hypothesis-and-decision-rule.md).
-[Учёт на синтетике](research/funding-carry/cycle-1/1-accounting.md) проверен. Для [G1](research/funding-carry/cycle-1/data-g1.md) предстоит реализовать частичную внешнюю сверку. Предыдущий цикл funding/basis закрыт в PR #14.
+[Учёт на синтетике](research/funding-carry/cycle-1/1-accounting.md) проверен. Для [G1](research/funding-carry/cycle-1/data-g1.md) реализована частичная внешняя сверка, допуск по данным пока не получен. Предыдущий цикл funding/basis закрыт в PR #14.
 
 ### История funding/basis
 
