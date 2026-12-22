@@ -1,8 +1,150 @@
 # Task 2 · допуск данных G1
 
+## Task 2.3 · допуск исторических данных 2026-12-22
+
+**G1 по данным пройден по поправке 3.** Состав фиксируется до проверки сигнала.
+В Task 3 остаются проверка ничьих и G2 на train. Стратегия не оценивалась.
+
+Оба прохода публичной истории Bybit совпали по исходным значениям. Для каждого
+контракта прошли все окна, смен шага нет. Поздний листинг POL исключён до загрузки
+по закреплённому снимку. Снимок сделан позже исследуемого периода и не устраняет
+риск отбора выживших инструментов. Частичная сверка не исключает общего пропуска
+в обоих запросах Bybit, особенно на train, где нет CryptoHFTData.
+Внешний архив проверяет объявленные сроки, а не значения и факт платежа.
+
+Весь ряд без markPrice. По поправке 2 используется закрытие свечи linear 1h в τ
+(открытие τ − 1 ч). Для каждой метки проверено наличие этой свечи, включая
+последнюю метку окна. В архиве сохранено отсутствие markPrice.
+
+### Команды и первичные проверки
+
+Код `0a7e4a9`, Python из проектной .venv, PYTHONPATH включает src и корень
+текущей копии. PyArrow установлен локально в logs/b3-deps. Сбор выполнялся
+с временным JWT. Для воспроизведения см. команды Task 2.2 ниже. Не запускать
+загрузку поверх готовых артефактов. В Git сохранены код и отчёт, локально —
+свидетельства, манифест и рыночная БД. Источники и все хеши отдельных файлов
+зафиксированы в JSONL. CSV и replay Tardis сверены с Task 2.1, как и все пробы
+CryptoHFTData внутри каталога. Единственный контроль до его начала,
+BTC за 2024-01-01 00 UTC, повторно вернул HTTP 404 и в перечень загрузки не входит.
+
+Фрагменты stdout команд `python -u -m scripts.funding_carry_evidence`
+и `python -u -m scripts.funding_carry_load --evidence $file --evidence-sha256 $digest`.
+Интервалы в гистограмме даны в часах. Часовые свечи включают прогрев 168 ч.
+
+~~~text
+evidence sha256=2ad2e8b5c1d68565d583e5fe674f4df7850d072c43296304a522089fbe7e18c7
+snapshot sha256=dfd42cd9a3dff93981b4d7a343311481731bbc0991a9f45efcdf25dec2b4ad9c
+BTC/USDT: eligible by snapshot, external evidence required
+ETH/USDT: eligible by snapshot, external evidence required
+SOL/USDT: eligible by snapshot, external evidence required
+XRP/USDT: eligible by snapshot, external evidence required
+AVAX/USDT: eligible by snapshot, external evidence required
+ADA/USDT: eligible by snapshot, external evidence required
+DOGE/USDT: eligible by snapshot, external evidence required
+BNB/USDT: eligible by snapshot, external evidence required
+POL/USDT: excluded, launch 2024-09-05 08:30 UTC after warmup start
+evidence sha256=2ad2e8b5c1d68565d583e5fe674f4df7850d072c43296304a522089fbe7e18c7, interval=(2023-12-25 00:00 UTC, 2026-09-17 00:00 UTC]
+schema=13, source=https://api.bybit.com, market=linear
+BTC/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+train: [2024-01-01 00:00 UTC, 2025-05-10 00:00 UTC); 11880 hourly bars
+validation: [2025-05-10 00:00 UTC, 2025-11-24 00:00 UTC); 4752 hourly bars
+test: [2025-11-24 00:00 UTC, 2026-09-17 00:00 UTC); 7128 hourly bars
+ETH/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+SOL/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+XRP/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+AVAX/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+ADA/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+DOGE/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+BNB/USDT linear 1h: 23928/23928; missing 0; duplicates 0; off-grid 0
+fixed universe=('BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT', 'AVAX/USDT', 'ADA/USDT', 'DOGE/USDT', 'BNB/USDT'), N=8, k=2
+BTC/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+ETH/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+SOL/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+XRP/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+AVAX/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+ADA/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+DOGE/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+BNB/USDT: events=2991, gaps_h={8: 2990}, missing_mark=2991/2991 (100.000%), resolution=1e-8
+B3 manifest=C:\workspace\funding-carry\data\funding_carry.b3.json, sha256=c2fa83f9a643dc7dfacada28a35644708a87a084f02199a48d28d71ba6276233
+data sha256=a8bf38a65be2b98c5ba0f23cff15c511e6310a6bf619f63fdabc133bda4eafcf
+~~~
+
+### Независимое чтение архива и повтор B3
+
+`python docs/research/funding-carry/cycle-1/availability/verify_g1.py` из корня проекта.
+Строка hashes содержит SHA-256 внешних свидетельств, манифеста и базы в этом порядке.
+Для каждого окна указаны число начислений, уникальные подтверждённые сроки, их доля
+и максимальный промежуток между подтверждениями с учётом краёв в часах.
+Строки changes перечисляют стыки, passes — хеши полных проходов по каждому символу.
+Счётчики empty и late отражают исходные строки до сокращения повторов.
+Значения ставок запрашиваются только на train после проверки связей и состава.
+
+~~~text
+hashes 2ad2e8b5c1d68565d583e5fe674f4df7850d072c43296304a522089fbe7e18c7 c2fa83f9a643dc7dfacada28a35644708a87a084f02199a48d28d71ba6276233 a8bf38a65be2b98c5ba0f23cff15c511e6310a6bf619f63fdabc133bda4eafcf
+integrity, manifest, B3 replay OK
+symbol window events confirmed fraction max_uncovered_h
+BTC/USDT train 1485 51 0.03434343434343434 728.0
+BTC/USDT validation 594 449 0.7558922558922558 640.0
+BTC/USDT test 891 794 0.8911335578002245 600.0
+BTC/USDT changes []
+BTC/USDT passes 3ec172a13222caf5b9502d83a23612c3866ab05836cf5164581cb2f1f5f7a74a 3ec172a13222caf5b9502d83a23612c3866ab05836cf5164581cb2f1f5f7a74a
+ETH/USDT train 1485 51 0.03434343434343434 728.0
+ETH/USDT validation 594 444 0.7474747474747475 640.0
+ETH/USDT test 891 795 0.8922558922558923 600.0
+ETH/USDT changes []
+ETH/USDT passes 341547210f4e741e5bd30ffbad960c7c74402bf206a94e0c44383cdf0eaaf994 341547210f4e741e5bd30ffbad960c7c74402bf206a94e0c44383cdf0eaaf994
+SOL/USDT train 1485 51 0.03434343434343434 728.0
+SOL/USDT validation 594 447 0.7525252525252525 640.0
+SOL/USDT test 891 800 0.8978675645342312 600.0
+SOL/USDT changes []
+SOL/USDT passes a4b25cb2007c70a81d48fe5880250b6384c71f2899c4a3b4090c25db41262e62 a4b25cb2007c70a81d48fe5880250b6384c71f2899c4a3b4090c25db41262e62
+XRP/USDT train 1485 51 0.03434343434343434 728.0
+XRP/USDT validation 594 441 0.7424242424242424 704.0
+XRP/USDT test 891 795 0.8922558922558923 600.0
+XRP/USDT changes []
+XRP/USDT passes 981a275c846c1640c63c8797ad58c1c335368d6872353ff0cc9ba34f71a21be9 981a275c846c1640c63c8797ad58c1c335368d6872353ff0cc9ba34f71a21be9
+AVAX/USDT train 1485 51 0.03434343434343434 728.0
+AVAX/USDT validation 594 447 0.7525252525252525 640.0
+AVAX/USDT test 891 801 0.898989898989899 600.0
+AVAX/USDT changes []
+AVAX/USDT passes 9fc2ee15fa53480c69cd65a947ec93ee78ffd4d0fc93fd873306c576a11f819a 9fc2ee15fa53480c69cd65a947ec93ee78ffd4d0fc93fd873306c576a11f819a
+ADA/USDT train 1485 51 0.03434343434343434 728.0
+ADA/USDT validation 594 443 0.7457912457912458 640.0
+ADA/USDT test 891 793 0.8900112233445566 600.0
+ADA/USDT changes []
+ADA/USDT passes e1e5197b9bec5572ebf3f86755af12e2b49e569da57b0b5cab2659c517b17575 e1e5197b9bec5572ebf3f86755af12e2b49e569da57b0b5cab2659c517b17575
+DOGE/USDT train 1485 51 0.03434343434343434 728.0
+DOGE/USDT validation 594 447 0.7525252525252525 640.0
+DOGE/USDT test 891 794 0.8911335578002245 600.0
+DOGE/USDT changes []
+DOGE/USDT passes 5d2aa40c3ea240a57d7584b9827c2b8af450a8b667b7936594bb47f8ccb3779f 5d2aa40c3ea240a57d7584b9827c2b8af450a8b667b7936594bb47f8ccb3779f
+BNB/USDT train 1485 51 0.03434343434343434 728.0
+BNB/USDT validation 594 449 0.7558922558922558 640.0
+BNB/USDT test 891 794 0.8911335578002245 600.0
+BNB/USDT changes []
+BNB/USDT passes 6a0274bbe2105fdfd66c96602ae9d311674181cc7fc2c8122a725c002d7ced89 6a0274bbe2105fdfd66c96602ae9d311674181cc7fc2c8122a725c002d7ced89
+train resolution violations 0
+missing fallback close at settlement 0
+source [files, missing, rows, empty, late] {'csv': [264, 0, 32920241, 34, 9762], 'replay': [24, 0, 7220, 7187, 8], 'hft': [78973, 6731, 323827199, 323807688, 3]}
+train external coverage 3.43% 3.43%
+validation external coverage 74.24% 75.59%
+test external coverage 89.00% 89.90%
+~~~
+
+### Регрессия
+
+`python -m pytest tests/ -q -o addopts=-ra -n auto --dist worksteal`
+и `python -m ruff check src/ scripts/funding_carry*.py scripts/load_funding_basis.py tests/test_funding_carry*.py`
+завершились с кодом 0. Конец stdout:
+
+~~~text
+945 passed, 20 skipped, 1 xfailed in 362.96s (0:06:02)
+All checks passed!
+~~~
+
 ## Task 2.2 · реализация поправки 3 на синтетике
 
-**Данные ещё не допущены.** В [плане](../plan.md) следующий шаг — Task 2.3.
+На момент завершения реализации данные ещё не были допущены.
 Воспроизведение из корня проекта после установки зависимостей `.[dev]`.
 Для параллельной загрузки передать ключ в переменной процесса
 `CRYPTOHFTDATA_API_KEY`. [Авторизация](https://www.cryptohftdata.com/docs/rest-authentication)

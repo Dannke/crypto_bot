@@ -27,7 +27,7 @@
 2. **Полнота фандинга зависит от источника.**
    - Для BTC и ETH в funding/basis есть [отдельный архив](../research/funding-basis/cycle-1/data-g1.md)
      и [последние начисления](../research/funding-basis/cycle-1/4-closure.md).
-     Для [межсекционного carry](../research/funding-carry/plan.md) требуется своя проверка G1.
+     Для [межсекционного carry](../research/funding-carry/plan.md) пройдена [проверка данных G1](../research/funding-carry/cycle-1/data-g1.md) с частичным внешним покрытием.
    - В архивной `data/crypto_bot.db` в `funding_rates` — только 2024-01-01 00:00 … 2024-02-01 00:00, восемь символов по 94
      события, у POL/USDT ни одного (приложение A документа Task 0 межсекционного carry). Для последующих окон эта БД
      не обеспечивает полного учёта фандинга.
