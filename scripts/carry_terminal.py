@@ -43,7 +43,11 @@ def save_terminal(path: Path, events: list[FundingEvent]) -> str:
     with TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / "settlements.json"
         staged.write_bytes(raw)
-        os.link(staged, path)
+        # На Windows rename запрещает замену существующего файла, на POSIX — нет.
+        if os.name == "nt":
+            os.rename(staged, path)
+        else:
+            os.link(staged, path)
     return hashlib.sha256(raw).hexdigest()
 
 

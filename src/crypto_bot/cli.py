@@ -144,11 +144,13 @@ def backtest(ctx, symbol, timeframe, start, end, conflict, market, config):
     click.echo(f"{'='*60}")
     click.echo(f"  Total trades:   {summary.total_trades}")
     click.echo(f"  Win rate:       {summary.win_rate*100:.1f}%")
-    click.echo(f"  Total P&L:      {summary.total_pnl_pct:+.2f}%")
+    click.echo(f"  Closed P&L:     {summary.total_pnl_pct:+.2f}%")
+    click.echo(f"  Account:        {summary.account_report()}")
     click.echo(f"  Closed by SL:   {summary.closed_by_sl}")
     click.echo(f"  Closed by TP:   {summary.closed_by_tp}")
-    click.echo(f"  Max drawdown:   {summary.max_drawdown_pct:.2f}%")
-    click.echo(f"  Sharpe (simpl): {summary.sharpe_ratio:.2f}")
+
+    if summary.total_trades:
+        click.echo(f"  Sharpe (simpl): {summary.sharpe_ratio:.2f}")
     click.echo(f"{'='*60}\n")
 
 

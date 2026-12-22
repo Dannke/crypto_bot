@@ -469,3 +469,130 @@ def test_tick_credits_funding_before_it_decides(tmp_path, monkeypatch) -> None:
     decided = [ts for kind, ts in calls if kind == "decide"]
     assert decided, "портфельный тик не вызывался ни разу"
     assert all(calls.index(("accrue", ts)) < calls.index(("decide", ts)) for ts in decided)
+
+@pytest.mark.parametrize("side, sign", [(Side.LONG, 1), (Side.SHORT, -1)])
+def test_linear_reversal_settlement_and_terminal_equity(tmp_path, monkeypatch, side, sign) -> None:
+    """Reconcile both sides with the journal across a reversal and an unclosed leg."""
+    symbol = "BTC/USDT"
+    start, flip, end = (T0 + h * HOUR for h in (1, 4, 8))
+    source = _events(symbol, {start: 0.001, flip: -0.0002, end: 0.0003})
+    bt = _backtester(tmp_path, {symbol: _rising(8)}, T0, end, funding_source=source)
+    ex = bt._executor
+    monkeypatch.setattr(ex, "_costs", CompositeCostModel.bybit_perp_default())
+    first = _open(ex, symbol, side, 0.1, 100.0, start)
+    try:
+        bt._accrue_funding(start)
+        assert bt._mark_to_market_equity(start) == pytest.approx(10000 - first.size * 100 * 0.001)
+        bt._accrue_funding(flip)
+        ex.close_position_for_symbol(symbol, "1h", exit_price=103.0, closed_at_ms=flip)
+        other = Side.SHORT if side == Side.LONG else Side.LONG
+        last = _open(ex, symbol, other, 0.1, 103.0, flip)
+        for tick in (flip, end, end):
+            bt._accrue_funding(tick)
+        bt._record_equity(end, terminal=True)
+
+        old_payment = sign * first.size * 103 * -0.0002
+        new_payment = -sign * last.size * 107 * 0.0003
+        assert _payments(bt._db) == [(flip, pytest.approx(old_payment)), (end, pytest.approx(new_payment))]
+        assert first.funding_abs == pytest.approx(-old_payment)
+        assert last.funding_abs == pytest.approx(-new_payment)
+        assert first.is_closed and last.is_open
+        assert len(Repositories(bt._db).positions.list_open()) == 1
+        price = sign * (first.size * (103 - 100) - last.size * (107 - 103))
+        fees = 0.001 * (first.size * (100 + 103) + last.size * (103 + 107))
+        journal = sum(amount for _, amount in _payments(bt._db))
+        recorded = bt._db.conn.execute("SELECT equity FROM equity WHERE ts_ms = ?", (end,)).fetchone()
+        assert recorded[0] == pytest.approx(10000 + price - fees - journal)
+    finally:
+        bt._db.close()
+
+
+def test_terminal_equity_without_closed_trades(tmp_path, monkeypatch) -> None:
+    """An open position contributes to equity even without a single closed trade."""
+    symbol = "BTC/USDT"
+    end = T0 + 8 * HOUR
+    bt = _backtester(tmp_path, {symbol: _rising(8)}, T0, end, funding_source=_events(symbol, {end: -0.0002}))
+    ex = bt._executor
+    monkeypatch.setattr(ex, "_costs", CompositeCostModel.bybit_perp_default())
+    try:
+        assert ex.tracker.get_summary().account_pnl_abs is None
+        assert "N/A" in ex.tracker.get_summary().account_report()
+        assert not ex.tracker.equity_history
+        bt._record_equity(T0 + HOUR)
+        assert not ex.tracker.positions
+        flat = ex.tracker.get_summary()
+        assert (flat.account_pnl_abs, flat.open_positions, flat.equity_ticks) == (0, 0, 1)
+        position = _open(ex, symbol, Side.LONG, 0.1, 101, T0 + 2 * HOUR)
+        for hour in range(2, 9):
+            tick = T0 + hour * HOUR
+            bt._accrue_funding(tick)
+            bt._record_equity(tick, terminal=tick == end)
+        assert position.is_open
+        assert ex.tracker.get_summary().total_trades == 0
+        delta = position.size * (107 - 101 + 107 * 0.0002 - (101 + 107) * 0.001)
+        assert ex.tracker.equity_history[-1][1] == pytest.approx(10000 + delta)
+        summary = ex.tracker.get_summary()
+        assert (summary.equity_ticks, summary.open_positions) == (8, 1)
+        assert summary.account_pnl_abs == pytest.approx(delta)
+        assert summary.account_pnl_pct == pytest.approx(delta / 100)
+        assert summary.account_max_drawdown_pct == pytest.approx(0.01)
+    finally:
+        bt._db.close()
+
+
+def test_account_marks_start_at_initial_capital_and_ignore_close_records(tmp_path):
+    ex, db = _executor(tmp_path)
+    try:
+        tracker = ex.tracker
+        now = datetime.fromtimestamp(T0 / 1000, tz=UTC)
+        tracker.record_equity(now, 9500)
+        assert tracker.get_summary().account_max_drawdown_pct == pytest.approx(5)
+        _open(ex, "BTC/USDT", Side.LONG, 0.1, 100, T0)
+        ex.close_position_for_symbol("BTC/USDT", "1h", exit_price=50, closed_at_ms=T0 + HOUR)
+        tracker.record_equity(datetime.fromtimestamp((T0 + HOUR) / 1000, tz=UTC), 11000)
+        tracker.record_equity(datetime.fromtimestamp((T0 + 2 * HOUR) / 1000, tz=UTC), 9900)
+        summary = tracker.get_summary()
+        assert summary.equity_ticks == 3
+        assert summary.total_trades == 1
+        assert summary.account_pnl_abs == -100
+        assert summary.account_max_drawdown_pct == pytest.approx(10)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("side, sign", [(Side.LONG, 1), (Side.SHORT, -1)])
+@pytest.mark.parametrize("exit_kind", ["rebalance", "emergency_drawdown", "terminal"])
+def test_carry_execution_costs_match_terminal_mark(tmp_path, monkeypatch, side, sign, exit_kind):
+    """Match the registered cost equation against actual fills and terminal valuation."""
+    symbol = "BTC/USDT"
+    end = T0 + 8 * HOUR
+    bt = _backtester(tmp_path, {symbol: _rising(8)}, T0, end, funding_source=_events(symbol, {end: 0.001}))
+    ex = bt._executor
+    monkeypatch.setattr(ex, "_costs", CompositeCostModel.funding_carry_linear())
+    try:
+        pos = _open(ex, symbol, side, 0.25, 100, T0 + HOUR)
+        entry = 100 * (1 + sign * 0.0002)
+        exit_price = 107 * (1 - sign * 0.0002)
+        q = 2500 / entry
+        assert pos.entry_price == pytest.approx(entry)
+        assert pos.size == pytest.approx(q)
+        assert pos.entry_fee_abs == pytest.approx(2500 * 0.00055, abs=1e-10)
+        bt._accrue_funding(end)
+        carry = -sign * q * 107 * 0.001
+        assert _payments(bt._db) == [(end, pytest.approx(-carry))]
+        expected = sign * q * (exit_price - entry) - q * (entry + exit_price) * 0.00055 + carry
+        assert bt._mark_to_market_equity(end, terminal=True) == pytest.approx(10000 + expected, abs=1e-9)
+        if exit_kind == "rebalance":
+            ex.close_position_for_symbol(symbol, "1h", exit_price=107, closed_at_ms=end)
+        elif exit_kind == "emergency_drawdown":
+            ex.close_all_positions(exit_kind, {symbol: {"1h": 107}}, closed_at_ms=end)
+        bt._record_equity(end, terminal=True)
+        assert ex.tracker.get_summary().account_pnl_abs == pytest.approx(expected, abs=1e-9)
+        row = bt._db.conn.execute("SELECT exit_price, closed_at_ms FROM positions").fetchone()
+        if exit_kind == "terminal":
+            assert pos.is_open and tuple(row) == (None, None)
+        else:
+            assert pos.is_closed and tuple(row) == (pytest.approx(exit_price), end)
+            assert pos.pnl_abs == pytest.approx(expected, abs=1e-9)
+    finally:
+        bt._db.close()

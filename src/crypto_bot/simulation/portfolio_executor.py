@@ -26,7 +26,7 @@ from ..core.logging_setup import get_logger
 from ..core.types import DecisionRecord, Position
 from ..data.funding import HistoricalFundingSource
 from ..data.instruments import InstrumentCache
-from ..execution.costs import CompositeCostModel, ExecutionCostModel
+from ..execution.costs import CompositeCostModel, CostResult, ExecutionCostModel
 from ..portfolio import PositionIntent
 from ..portfolio.models import PAIR_CASH_RESERVE, PAIR_LEG_WEIGHT
 from ..simulation.executor import _resolve_tf_tp
@@ -353,12 +353,16 @@ class PortfolioExecutor:
                 maintenance += notional * maintenance_rate
         return PairAccountState(cash, equity, collateral, maintenance, gross, net)
 
+    def _market_exit(self, position: PaperPosition, mark: float) -> CostResult:
+        """Price the offsetting order once for live inventory or an actual exit."""
+        side = Side.SHORT if position.side == Side.LONG else Side.LONG
+        return self._costs.calculate(position.size, mark, side, is_maker=False, spread_pct=0.0)
+
     def liquidation_cost(self, position: PaperPosition, mark: float) -> float:
         if position.leg_group is not None:
             exit_price, fee = pair_exit_cost(position, mark)
             return abs(mark - exit_price) * position.size + fee
-        side = Side.SHORT if position.side == Side.LONG else Side.LONG
-        fill = self._costs.calculate(position.size, mark, side, is_maker=False, spread_pct=0.0)
+        fill = self._market_exit(position, mark)
         return fill.slippage_abs + fill.fee_abs
 
     def handle_selected(self, report, *, current_prices: dict | None = None):
@@ -474,7 +478,7 @@ class PortfolioExecutor:
         tp_multiple = _resolve_tf_tp(self._take_profit_risk_multiple, tf)
         levels = self._sltp.calculate(entry, intent.side, atr_pct, reward_risk_ratio=tp_multiple)
         entry_fee_abs = self._costs.calculate(
-            size, entry, intent.side, is_maker=False, spread_pct=0.0
+            size, entry_price, intent.side, is_maker=False, spread_pct=spread_pct
         ).fee_abs
 
         position_id = self._repos.positions.insert(
@@ -784,9 +788,8 @@ class PortfolioExecutor:
             else:
                 continue
 
-            exit_fee_abs = self._costs.calculate(
-                paper_pos.size, exit_price, paper_pos.side, is_maker=False, spread_pct=0.0
-            ).fee_abs
+            fill = self._market_exit(paper_pos, exit_price)
+            exit_price, exit_fee_abs = fill.adjusted_price, fill.fee_abs
 
             self._tracker.close_position(
                 paper_pos, exit_price, closed_by=closed_by, exit_fee_abs=exit_fee_abs
@@ -867,9 +870,8 @@ class PortfolioExecutor:
 
         exit_price = exit_price if exit_price is not None and exit_price > 0 else paper_pos.entry_price
 
-        exit_fee_abs = self._costs.calculate(
-            paper_pos.size, exit_price, paper_pos.side, is_maker=False, spread_pct=0.0
-        ).fee_abs
+        fill = self._market_exit(paper_pos, exit_price)
+        exit_price, exit_fee_abs = fill.adjusted_price, fill.fee_abs
         self._tracker.close_position(
             paper_pos, exit_price, closed_by=reason, exit_fee_abs=exit_fee_abs
         )
@@ -935,9 +937,8 @@ class PortfolioExecutor:
             del pending_exits[key]
             # Execute fallback at market price (taker). Рыночный выход исполняется
             # по цене бара, на котором обнаружен таймаут, а не по цене входа.
-            fallback_fee_abs = self._costs.calculate(
-                paper_pos.size, close, side, is_maker=False, spread_pct=0.0
-            ).fee_abs
+            fill = self._market_exit(paper_pos, close)
+            close, fallback_fee_abs = fill.adjusted_price, fill.fee_abs
             self._tracker.close_position(
                 paper_pos, close, closed_by="timeout_fallback", exit_fee_abs=fallback_fee_abs
             )
@@ -1060,9 +1061,8 @@ class PortfolioExecutor:
             if exit_price is None or exit_price <= 0:
                 exit_price = paper_pos.entry_price
 
-            exit_fee_abs = self._costs.calculate(
-                paper_pos.size, exit_price, paper_pos.side, is_maker=False, spread_pct=0.0
-            ).fee_abs
+            fill = self._market_exit(paper_pos, exit_price)
+            exit_price, exit_fee_abs = fill.adjusted_price, fill.fee_abs
 
             self._tracker.close_position(
                 paper_pos, exit_price, closed_by=reason, exit_fee_abs=exit_fee_abs
